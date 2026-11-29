@@ -6,8 +6,10 @@ mod claude_api;
 mod clip;
 mod config;
 mod controls;
+mod drives;
 mod markdown;
 mod nets;
+mod netspeed;
 mod player;
 mod power;
 mod privacy;
@@ -16,6 +18,7 @@ mod shelf;
 mod status;
 mod sysinfo;
 mod tap;
+mod usb;
 mod weather;
 
 use std::cell::RefCell;
@@ -67,6 +70,8 @@ const EAR: f64 = 8.0; // concave "flare" where the island meets the top edge
 const WING: f64 = 42.0; // extra width on each side of the notch when collapsed
 const EXP_W: f64 = 650.0;
 const EXP_BODY_H: f64 = 144.0; // height below the notch when expanded
+/// Controls page: tiles, two sliders and the internet speed row.
+const CONTROLS_BODY_H: f64 = 188.0;
 const PAD: f64 = 22.0;
 /// Body height of the music page (taller: progress + transport + volume rows).
 const MUSIC_BODY_H: f64 = 172.0;
@@ -131,9 +136,10 @@ enum Page {
     Weather,
     Camera,
     Controls,
+    Drives,
 }
 
-const PAGES: [(Page, &str); 8] = [
+const PAGES: [(Page, &str); 9] = [
     (Page::Music, "music.note"),
     (Page::Claude, "sparkle"),
     (Page::Shelf, "tray.full.fill"),
@@ -142,7 +148,40 @@ const PAGES: [(Page, &str); 8] = [
     (Page::Weather, "cloud.sun.fill"),
     (Page::Camera, "camera.fill"),
     (Page::Controls, "switch.2"),
+    (Page::Drives, "externaldrive.fill"),
 ];
+
+/// Storage page: volumes, then a small file browser.
+const DRIVES_BODY_H: f64 = 252.0;
+const VOL_ROW: f64 = 50.0;
+const FILE_ROW: f64 = 30.0;
+
+/// What the storage page is browsing (shared cheaply with the frame).
+struct Browse {
+    root: std::path::PathBuf,
+    root_name: String,
+    path: std::path::PathBuf,
+    entries: Result<Vec<drives::Entry>, String>,
+}
+
+fn vol_rows(w: f64, top: f64, n: usize, scroll: f64) -> Vec<NSRect> {
+    (0..n).map(|i| rect(PAD - 6.0, top + 34.0 + i as f64 * VOL_ROW - scroll, w - 2.0 * PAD + 12.0, VOL_ROW - 4.0)).collect()
+}
+fn eject_rect(row: NSRect) -> NSRect {
+    rect(row.origin.x + row.size.width - 36.0, row.origin.y + (row.size.height - 28.0) / 2.0, 28.0, 28.0)
+}
+fn file_rows(w: f64, top: f64, n: usize, scroll: f64) -> Vec<NSRect> {
+    (0..n).map(|i| rect(PAD - 6.0, top + 44.0 + i as f64 * FILE_ROW - scroll, w - 2.0 * PAD + 12.0, FILE_ROW - 2.0)).collect()
+}
+fn drives_area(w: f64, top: f64, browsing: bool) -> NSRect {
+    if browsing { rect(0.0, top + 41.0, w, DRIVES_BODY_H - 47.0) } else { rect(0.0, top + 30.0, w, DRIVES_BODY_H - 36.0) }
+}
+fn browse_back_rect(top: f64) -> NSRect {
+    rect(PAD - 10.0, top + 6.0, 30.0, 30.0)
+}
+fn finder_rect(w: f64, top: f64) -> NSRect {
+    rect(w - PAD - 96.0, top + 9.0, 96.0, 24.0)
+}
 /// Claude page: usage bars + the "ask" field; taller once there's an answer.
 const CLAUDE_BODY_H: f64 = 188.0;
 const CLAUDE_CHAT_H: f64 = 390.0;
@@ -292,6 +331,8 @@ enum Banner {
     Brightness(f64, i8),
     /// countdown finished (minutes it ran for)
     TimerDone(u32),
+    /// USB device plugged in (true) / out (false) — details in `usb_info`
+    Usb(bool),
 }
 
 impl Banner {
@@ -301,6 +342,7 @@ impl Banner {
             Banner::Charging(_) => CHARGE_SECS,
             Banner::LowBattery(_) => 4.0,
             Banner::TimerDone(_) => 6.0,
+            Banner::Usb(_) => 4.5,
             Banner::Volume(..) | Banner::Brightness(..) => 1.8,
         }
     }
@@ -309,12 +351,42 @@ impl Banner {
             Banner::Charging(_) => CHARGE_WING,
             Banner::LowBattery(_) => CHARGE_WING + 22.0,
             Banner::TimerDone(_) => CHARGE_WING,
+            Banner::Usb(_) => USB_WING,
             Banner::Volume(..) | Banner::Brightness(..) => LEVEL_WING,
         }
     }
     fn is_level(self) -> bool {
         matches!(self, Banner::Volume(..) | Banner::Brightness(..))
     }
+}
+/// Each side of the USB banner: as wide as its text needs, within limits.
+const USB_WING: f64 = 120.0;
+const USB_WING_MAX: f64 = 150.0;
+
+/// SF Symbol sized for small buttons (11 pt).
+fn small_symbol(name: &str) -> Option<Retained<NSImage>> {
+    let img = NSImage::imageWithSystemSymbolName_accessibilityDescription(&NSString::from_str(name), None)?;
+    let cfg = NSImageSymbolConfiguration::configurationWithPointSize_weight(11.0, unsafe { NSFontWeightMedium });
+    img.imageWithSymbolConfiguration(&cfg)
+}
+
+/// Width of `text` in `font`.
+fn text_width(text: &str, font: &NSFont) -> f64 {
+    unsafe {
+        let keys: [&NSAttributedStringKey; 1] = [NSFontAttributeName];
+        let vals: [&AnyObject; 1] = [font];
+        NSString::from_str(text).sizeWithAttributes(Some(&NSDictionary::from_slices(&keys, &vals))).width
+    }
+}
+
+/// How wide each side of the USB banner must be for this device.
+fn usb_wing(info: &usb::Info, plugged: bool) -> f64 {
+    let label = if plugged { info.kind.label().to_string() } else { format!("ถอด{}แล้ว", info.kind.label()) };
+    let left = 44.0 + text_width(&label, &font(13.0, unsafe { NSFontWeightSemibold })) + 10.0;
+    let name = text_width(&info.name, &font(12.0, unsafe { NSFontWeightSemibold }));
+    let detail = text_width(&info.detail, &font(10.5, 0.0));
+    let right = 26.0 + name.max(detail);
+    left.max(right).clamp(96.0, USB_WING_MAX).ceil()
 }
 /// How far the collapsed island bulges out on each side while hovered.
 const HOVER_GROW: f64 = 14.0;
@@ -365,6 +437,13 @@ fn ctl_layout(w: f64, top: f64) -> CtlLayout {
         bri_icon,
         bri_track,
     }
+}
+
+/// Internet speed row under the sliders: (whole row, "test" button).
+fn speed_row(w: f64, top: f64) -> (NSRect, NSRect) {
+    let row = rect(PAD - 6.0, top + 142.0, w - 2.0 * PAD + 12.0, 32.0);
+    let btn = rect(row.origin.x + row.size.width - 128.0, row.origin.y + 4.0, 122.0, 24.0);
+    (row, btn)
 }
 
 /// Do we know (and can we set) the player's own volume?
@@ -498,6 +577,8 @@ struct State {
     ask_pending: bool,
     ask_field: Option<Retained<NSTextField>>,
     ask_view: Option<Retained<NSScrollView>>,
+    /// "copy the answer" button over the answer's top-right corner
+    ask_copy: Option<Retained<objc2_app_kit::NSButton>>,
     // file shelf
     shelf: Vec<std::path::PathBuf>,
     /// while dragging files over the island: true = the shelf half
@@ -515,6 +596,11 @@ struct State {
     /// CPU / RAM / temperature for the strip next to the battery.
     sys: Option<sysinfo::Stats>,
     sys_rx: Receiver<sysinfo::Stats>,
+    /// last speed test: result or error
+    speed: Option<Result<netspeed::TestResult, String>>,
+    /// a test is running since…
+    speed_since: Option<Instant>,
+    speed_rx: Option<Receiver<Result<netspeed::TestResult, String>>>,
     /// Live system-audio tap for the equaliser (only while music plays).
     tap: Option<tap::Tap>,
     tap_failed_at: Option<Instant>,
@@ -550,11 +636,27 @@ struct State {
     timer_last: u32,
     timer_shown: i64,
     timer_done: Option<Instant>,
+    /// the USB device the current USB banner is about
+    usb_info: Option<usb::Info>,
+    usb_wing: f64,
+    /// when the last USB banner ended (to fold it away slowly)
+    usb_until: Option<Instant>,
     /// clipboard history, newest first (memory only)
     clip: Vec<(String, Instant)>,
     clip_change: isize,
     clip_hover: Option<usize>,
     clip_copied: Option<Instant>,
+    drives: Vec<drives::Volume>,
+    browse: Option<std::rc::Rc<Browse>>,
+    drive_scroll: f64,
+    drive_hover: Option<usize>,
+    /// last volume refresh (every 2 s while the page is open)
+    drives_at: Option<Instant>,
+    drive_msg: Option<(String, Instant)>,
+    ejecting: Option<std::path::PathBuf>,
+    eject_rx: Option<Receiver<Result<(), String>>>,
+    /// USB-drive banner was clicked: open the new drive once it's listed
+    open_drive_next: bool,
     /// lowest battery level we've already warned about (100 = none)
     low_warned: u8,
     expanded: bool,
@@ -754,6 +856,11 @@ define_class!(
         }
 
         /// Return in the "ask Claude" field.
+        #[unsafe(method(copyAnswer:))]
+        fn copy_answer_action(&self, _sender: Option<&AnyObject>) {
+            self.copy_answer();
+        }
+
         #[unsafe(method(askSubmit:))]
         fn ask_submit_action(&self, _sender: Option<&AnyObject>) {
             self.ask_submit();
@@ -766,7 +873,11 @@ define_class!(
             if self.ivars().state.borrow().detail.is_some() {
                 self.scroll_list(dy);
             } else {
-                self.scroll_mview(dy);
+                if self.ivars().state.borrow().page == Page::Drives {
+                    self.scroll_drives(dy);
+                } else {
+                    self.scroll_mview(dy);
+                }
             }
         }
 
@@ -873,6 +984,28 @@ define_class!(
             };
             if oh != self.ivars().state.borrow().out_hover {
                 self.ivars().state.borrow_mut().out_hover = oh;
+                self.setNeedsDisplay(true);
+            }
+            let dh = {
+                let st = self.ivars().state.borrow();
+                if st.expanded && st.page == Page::Drives {
+                    let w = self.inner_width();
+                    let top = st.geo.notch_h;
+                    let area = drives_area(w, top, st.browse.is_some());
+                    match &st.browse {
+                        _ if !contains(area, p) => None,
+                        Some(b) => {
+                            let n = b.entries.as_ref().map(|e| e.len()).unwrap_or(0);
+                            file_rows(w, top, n, st.drive_scroll).iter().position(|r| contains(*r, p))
+                        }
+                        None => vol_rows(w, top, st.drives.len(), st.drive_scroll).iter().position(|r| contains(*r, p)),
+                    }
+                } else {
+                    None
+                }
+            };
+            if dh != self.ivars().state.borrow().drive_hover {
+                self.ivars().state.borrow_mut().drive_hover = dh;
                 self.setNeedsDisplay(true);
             }
             let ch = {
@@ -1516,6 +1649,7 @@ fn enabled_pages() -> Vec<(Page, &'static str)> {
             Page::Claude => c.tab_claude,
             Page::Shelf => c.tab_shelf,
             Page::Clipboard => c.tab_clipboard,
+            Page::Drives => c.tab_drives,
             Page::Timer => c.tab_timer,
             Page::Weather => c.tab_weather,
             Page::Camera => c.tab_camera,
@@ -1529,7 +1663,13 @@ fn enabled_pages() -> Vec<(Page, &'static str)> {
 fn tab_rects(notch_h: f64) -> Vec<(Page, NSRect)> {
     let pages = enabled_pages();
     // 7–8 tabs only fit left of the notch when a bit narrower
-    let (pw, gap) = if pages.len() > 6 { (24.0, 2.0) } else { (28.0, 3.0) };
+    let (pw, gap) = if pages.len() > 8 {
+        (22.0, 2.0)
+    } else if pages.len() > 6 {
+        (24.0, 2.0)
+    } else {
+        (28.0, 3.0)
+    };
     let ph = 22.0_f64.min(notch_h - 6.0);
     let y = (notch_h - ph) / 2.0;
     pages
@@ -1671,15 +1811,25 @@ struct Frame {
     banner: Option<(Banner, Instant, Instant)>,
     privacy: privacy::Privacy,
     sys: Option<sysinfo::Stats>,
+    speed: Option<Result<netspeed::TestResult, String>>,
+    speed_since: Option<Instant>,
     limits: Option<Result<claude_api::Limits, String>>,
     shelf: Vec<std::path::PathBuf>,
     shelf_hover: Option<usize>,
     timer: Option<Timer>,
     timer_last: u32,
     timer_done: Option<Instant>,
+    /// the USB device the current USB banner is about
+    usb_info: Option<usb::Info>,
     clip: Vec<(String, Instant)>,
     clip_hover: Option<usize>,
     clip_copied: Option<Instant>,
+    drives: Vec<drives::Volume>,
+    browse: Option<std::rc::Rc<Browse>>,
+    drive_scroll: f64,
+    drive_hover: Option<usize>,
+    drive_msg: Option<String>,
+    ejecting: Option<std::path::PathBuf>,
     mirroring: bool,
     out_open: bool,
     outputs: Vec<audio::Output>,
@@ -1785,18 +1935,24 @@ impl NotchView {
         let (w, h) = if st.expanded {
             let body = match st.page {
                 Page::Controls if st.detail.is_some() => DETAIL_BODY_H,
+                Page::Controls => CONTROLS_BODY_H,
                 Page::Camera => CAMERA_BODY_H,
                 Page::Music if st.mview != MView::Player && !st.out_open && st.track.is_some() => SPLIT_BODY_H,
                 Page::Music if st.out_open => MUSIC_BODY_H.max(54.0 + (st.outputs.len() + st.out_bt.len()) as f64 * OUT_ROW_H),
                 Page::Music => MUSIC_BODY_H,
                 Page::Clipboard => CLIP_BODY_H,
+                Page::Drives => DRIVES_BODY_H,
                 Page::Claude if st.ask_answer.is_some() || st.ask_pending => CLAUDE_CHAT_H,
                 Page::Claude => CLAUDE_BODY_H,
                 _ => EXP_BODY_H,
             };
             (EXP_W.max(g.notch_w + 2.0 * WING), g.notch_h + body)
         } else {
-            let b = st.banner.map(|(b, ..)| b.wing()).unwrap_or(WING);
+            let b = match st.banner {
+                Some((Banner::Usb(_), ..)) => st.usb_wing,
+                Some((b, ..)) => b.wing(),
+                None => WING,
+            };
             (g.notch_w + 2.0 * b, g.notch_h)
         };
         let w = w + 2.0 * EAR;
@@ -1953,7 +2109,13 @@ impl NotchView {
 
     fn relayout(&self) {
         let frame = self.target_frame();
-        let win = self.ivars().state.borrow().window.clone();
+        let (win, usb_open, usb_close) = {
+            let st = self.ivars().state.borrow();
+            let usb_open = !st.expanded && matches!(st.banner, Some((Banner::Usb(_), ..)));
+            // the USB banner just ended → fold away slowly too
+            let usb_close = !st.expanded && st.banner.is_none() && st.usb_until.is_some_and(|t| t.elapsed().as_secs_f64() < 1.0);
+            (st.window.clone(), usb_open, usb_close)
+        };
         let Some(win) = win else { return };
         let cur = win.frame();
         let expanding = frame.size.width > cur.size.width + 0.5 || frame.size.height > cur.size.height + 0.5;
@@ -1962,7 +2124,12 @@ impl NotchView {
             // Springy overshoot when growing (open / hover bulge), smooth ease
             // when shrinking.
             let big = frame.size.height > cur.size.height + 0.5;
-            let (dur, f) = if expanding && big {
+            let (dur, f) = if usb_open && expanding {
+                // USB plugged: glide out slowly, no bounce
+                (0.9, CAMediaTimingFunction::functionWithControlPoints(0.22, 1.0, 0.36, 1.0))
+            } else if usb_close {
+                (0.65, CAMediaTimingFunction::functionWithControlPoints(0.45, 0.0, 0.25, 1.0))
+            } else if expanding && big {
                 (0.45, CAMediaTimingFunction::functionWithControlPoints(0.3, 1.35, 0.5, 1.0))
             } else if expanding {
                 // hover bulge: quicker, bouncier
@@ -2056,6 +2223,18 @@ impl NotchView {
             (st.expanded, st.geo.notch_h, st.track.clone(), st.expanded_at.elapsed().as_secs_f64())
         };
         if !expanded {
+            // a USB drive was just plugged in: clicking its banner opens it
+            {
+                let mut st = self.ivars().state.borrow_mut();
+                let drive_banner = matches!(st.banner, Some((Banner::Usb(true), ..)))
+                    && st.usb_info.as_ref().is_some_and(|i| matches!(i.kind, usb::Kind::FlashDrive | usb::Kind::ExternalDrive | usb::Kind::CardReader));
+                if drive_banner && config::get().tab_drives {
+                    st.page = Page::Drives;
+                    st.page_changed = Instant::now();
+                    st.open_drive_next = true;
+                    st.drives_at = None;
+                }
+            }
             self.set_expanded(true);
             return;
         }
@@ -2116,6 +2295,10 @@ impl NotchView {
         }
         if page == Page::Shelf && p.y > notch_h {
             self.shelf_click(p);
+            return;
+        }
+        if page == Page::Drives && p.y > notch_h {
+            self.drives_click(p);
             return;
         }
         if page == Page::Clipboard && p.y > notch_h {
@@ -2246,6 +2429,21 @@ impl NotchView {
     fn controls_click(&self, p: NSPoint) {
         if self.ivars().state.borrow().detail.is_some() {
             return self.detail_click(p);
+        }
+        let (_, btn) = speed_row(self.inner_width(), self.ivars().state.borrow().geo.notch_h);
+        if contains(btn, p) {
+            let mut st = self.ivars().state.borrow_mut();
+            if st.speed_since.is_none() {
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let _ = tx.send(netspeed::speed_test());
+                });
+                st.speed_since = Some(Instant::now());
+                st.speed_rx = Some(rx);
+                drop(st);
+                self.setNeedsDisplay(true);
+            }
+            return;
         }
         let Some(ctl) = self.ctl_at(p) else { return };
         if let Some(pane) = settings_pane(ctl) {
@@ -2512,10 +2710,13 @@ impl NotchView {
         let w = self.inner_width();
         let mtm = self.mtm();
         if !want {
-            let (f, v) = {
+            let (f, v, c) = {
                 let mut st = self.ivars().state.borrow_mut();
-                (st.ask_field.take(), st.ask_view.take())
+                (st.ask_field.take(), st.ask_view.take(), st.ask_copy.take())
             };
+            if let Some(c) = c {
+                c.removeFromSuperview();
+            }
             if let Some(f) = f {
                 f.removeFromSuperview();
             }
@@ -2577,13 +2778,42 @@ impl NotchView {
                 tv.setTextContainerInset(NSSize::new(10.0, 10.0));
             }
             self.addSubview(&scroll);
-            self.ivars().state.borrow_mut().ask_view = Some(scroll);
+            // copy button, on top of the answer's top-right corner
+            let f = scroll.frame();
+            let btn = unsafe {
+                objc2_app_kit::NSButton::buttonWithTitle_target_action(&NSString::from_str("คัดลอก"), Some(self), Some(sel!(copyAnswer:)), mtm)
+            };
+            btn.setBordered(false);
+            btn.setFont(Some(&font(11.5, unsafe { NSFontWeightMedium })));
+            btn.setContentTintColor(Some(&NSColor::colorWithWhite_alpha(1.0, 0.7)));
+            if let Some(img) = small_symbol("doc.on.doc") {
+                btn.setImage(Some(&img));
+                btn.setImagePosition(objc2_app_kit::NSCellImagePosition::ImageLeading);
+            }
+            // left of the "esc  เริ่มใหม่" hint in the box's top-right corner
+            btn.setFrame(rect(f.origin.x + f.size.width - 84.0 - 82.0, f.origin.y + 2.0, 82.0, 20.0));
+            self.addSubview(&btn);
+            let mut st = self.ivars().state.borrow_mut();
+            st.ask_view = Some(scroll);
+            st.ask_copy = Some(btn);
+            drop(st);
             self.refresh_answer();
         } else if !need_view && have_view {
-            let v = self.ivars().state.borrow_mut().ask_view.take();
+            let (v, c) = {
+                let mut st = self.ivars().state.borrow_mut();
+                (st.ask_view.take(), st.ask_copy.take())
+            };
             if let Some(v) = v {
                 v.removeFromSuperview();
             }
+            if let Some(c) = c {
+                c.removeFromSuperview();
+            }
+        }
+        // copy button only once there's something to copy
+        if let Some(c) = &self.ivars().state.borrow().ask_copy {
+            let st = self.ivars().state.borrow();
+            c.setHidden(st.ask_pending || st.ask_answer.is_none());
         }
     }
 
@@ -2599,6 +2829,34 @@ impl NotchView {
             storage.setAttributedString(&rendered);
         }
         tv.scrollRangeToVisible(objc2_foundation::NSRange::new(0, 0));
+    }
+
+    /// Copy the whole answer (as written, Markdown included) to the clipboard.
+    fn copy_answer(&self) {
+        let (text, btn) = {
+            let st = self.ivars().state.borrow();
+            (st.ask_answer.clone(), st.ask_copy.clone())
+        };
+        let Some(text) = text else { return };
+        let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+        pb.clearContents();
+        pb.setString_forType(&NSString::from_str(&text), unsafe { objc2_app_kit::NSPasteboardTypeString });
+        if let Some(b) = btn {
+            b.setTitle(&NSString::from_str("คัดลอกแล้ว"));
+            if let Some(img) = small_symbol("checkmark") {
+                b.setImage(Some(&img));
+            }
+            b.setContentTintColor(Some(&NSColor::colorWithSRGBRed_green_blue_alpha(0.3, 0.85, 0.45, 1.0)));
+            let b2 = b.clone();
+            let back = RcBlock::new(move |_t: NonNull<NSTimer>| {
+                b2.setTitle(&NSString::from_str("คัดลอก"));
+                if let Some(img) = small_symbol("doc.on.doc") {
+                    b2.setImage(Some(&img));
+                }
+                b2.setContentTintColor(Some(&NSColor::colorWithWhite_alpha(1.0, 0.7)));
+            });
+            unsafe { NSTimer::scheduledTimerWithTimeInterval_repeats_block(1.5, false, &back) };
+        }
     }
 
     fn ask_submit(&self) {
@@ -3230,6 +3488,15 @@ impl NotchView {
                 }
                 redraw = true;
             }
+            if let Some(r) = st.speed_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                st.speed = Some(r);
+                st.speed_since = None;
+                st.speed_rx = None;
+                redraw = true;
+            }
+            if st.speed_since.is_some() && st.expanded && st.page == Page::Controls {
+                redraw = true; // "กำลังวัด 7 วิ"
+            }
             while let Ok(x) = st.sys_rx.try_recv() {
                 st.sys = Some(x);
                 if st.expanded {
@@ -3301,6 +3568,55 @@ impl NotchView {
                 st.clip.clear();
             }
             // Charger plugged in? (only the battery → AC transition)
+            if st.expanded && st.page == Page::Drives && st.drives_at.is_none_or(|t| t.elapsed().as_secs_f64() > 2.0) {
+                let v = drives::volumes();
+                if v != st.drives {
+                    st.drives = v;
+                    redraw = true;
+                }
+                st.drives_at = Some(Instant::now());
+                // banner click: jump straight into the newly plugged drive
+                if st.open_drive_next {
+                    let ext: Vec<drives::Volume> = st.drives.iter().filter(|d| d.ejectable).cloned().collect();
+                    if let Some(d) = ext.last() {
+                        st.open_drive_next = false;
+                        let b = Browse { root: d.path.clone(), root_name: d.name.clone(), path: d.path.clone(), entries: drives::list(&d.path) };
+                        st.browse = Some(std::rc::Rc::new(b));
+                        st.drive_scroll = 0.0;
+                        redraw = true;
+                    }
+                }
+                // the drive being browsed went away
+                if let Some(b) = st.browse.clone() {
+                    if !st.drives.iter().any(|d| d.path == b.root) {
+                        st.browse = None;
+                        st.drive_scroll = 0.0;
+                        redraw = true;
+                    }
+                }
+            }
+            if let Some(r) = st.eject_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                let name = st.ejecting.take().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+                st.eject_rx = None;
+                st.drive_msg = Some((match r {
+                    Ok(()) => format!("นำ {name} ออกแล้ว ถอดได้เลย"),
+                    Err(e) => e,
+                }, Instant::now()));
+                st.drives_at = None;
+                redraw = true;
+            }
+            for ev in usb::take_events() {
+                let (info, plugged) = match ev {
+                    usb::Event::Plugged(i) => (i, true),
+                    usb::Event::Unplugged(i) => (i, false),
+                };
+                let wing = usb_wing(&info, plugged);
+                changed_shape |= (wing - st.usb_wing).abs() > 0.5;
+                st.usb_wing = wing;
+                st.usb_info = Some(info);
+                st.drives_at = None; // a disk may have come or gone
+                new_banner = Some(Banner::Usb(plugged));
+            }
             if power::take_changed() {
                 let ac = power::on_ac();
                 if ac && !st.on_ac {
@@ -3351,6 +3667,7 @@ impl NotchView {
                 Banner::LowBattery(_) => cfg.banner_low_battery,
                 Banner::Volume(..) | Banner::Brightness(..) => cfg.banner_levels,
                 Banner::TimerDone(_) => true,
+                Banner::Usb(_) => cfg.banner_usb,
             });
             if let Some(nb) = new_banner.filter(|_| !st.expanded) {
                 let now = Instant::now();
@@ -3371,6 +3688,9 @@ impl NotchView {
             }
             if let Some((b, _, updated)) = st.banner {
                 if updated.elapsed().as_secs_f64() > b.secs() || st.expanded {
+                    if matches!(b, Banner::Usb(_)) {
+                        st.usb_until = Some(Instant::now());
+                    }
                     st.banner = None;
                     changed_shape = true;
                 } else {
@@ -3591,15 +3911,24 @@ impl NotchView {
             privacy: st.privacy.clone(),
             eq: st.tap.as_ref().map(|_| st.eq_levels),
             sys: st.sys,
+            speed: st.speed.clone(),
+            speed_since: st.speed_since,
             limits: st.limits.clone(),
             shelf: st.shelf.clone(),
             shelf_hover: st.shelf_hover,
             timer: st.timer,
             timer_last: st.timer_last,
             timer_done: st.timer_done,
+            usb_info: st.usb_info.clone(),
             clip: st.clip.clone(),
             clip_hover: st.clip_hover,
             clip_copied: st.clip_copied,
+            drives: st.drives.clone(),
+            browse: st.browse.clone(),
+            drive_scroll: st.drive_scroll,
+            drive_hover: st.drive_hover,
+            drive_msg: st.drive_msg.clone().filter(|(_, t)| t.elapsed().as_secs_f64() < 4.0).map(|(m, _)| m),
+            ejecting: st.ejecting.clone(),
             drop_to_shelf: st.drop_to_shelf,
             ask_open: st.ask_answer.is_some() || st.ask_pending,
             battery: st.controls.as_ref().and_then(|c| c.battery).map(|(p, c)| (p, c || st.on_ac)),
@@ -3680,13 +4009,19 @@ impl NotchView {
             let age = since.elapsed().as_secs_f64();
             let left = b.secs() - updated.elapsed().as_secs_f64();
             // fade in once the island has grown, fade out at the end
-            let a = ((age - 0.15) / 0.25).clamp(0.0, 1.0) * ((left - 0.05) / 0.25).clamp(0.0, 1.0);
+            let a = if matches!(b, Banner::Usb(_)) {
+                // slower: wait for the slow glide, then fade in / out gently
+                ((age - 0.4) / 0.6).clamp(0.0, 1.0) * ((left - 0.05) / 0.5).clamp(0.0, 1.0)
+            } else {
+                ((age - 0.15) / 0.25).clamp(0.0, 1.0) * ((left - 0.05) / 0.25).clamp(0.0, 1.0)
+            };
             match b {
                 Banner::Charging(pct) => self.draw_battery_banner(w, f.geo, age, a, pct, true),
                 Banner::LowBattery(pct) => self.draw_battery_banner(w, f.geo, age, a, pct, false),
                 Banner::Volume(v, muted, dir) => self.draw_level(w, f.geo, a, v, muted, dir, true, updated.elapsed().as_secs_f64()),
                 Banner::Brightness(v, dir) => self.draw_level(w, f.geo, a, v, false, dir, false, updated.elapsed().as_secs_f64()),
                 Banner::TimerDone(m) => self.draw_timer_banner(w, f.geo, a, m),
+                Banner::Usb(plugged) => self.draw_usb_banner(w, f.geo, a, plugged, f.usb_info.as_ref()),
             }
         }
         if f.banner.is_none()
@@ -3783,6 +4118,7 @@ impl NotchView {
                 Page::Claude => self.draw_claude(&f, w, a),
                 Page::Shelf => self.draw_shelf(&f, w, a),
                 Page::Clipboard => self.draw_clipboard(&f, w, a),
+                Page::Drives => self.draw_drives(&f, w, a),
                 Page::Timer => self.draw_timer(&f, w, a),
                 Page::Weather => self.draw_weather(&f, w, a),
                 Page::Camera => self.draw_camera(&f, w, a),
@@ -4181,6 +4517,35 @@ impl NotchView {
     }
 
     /// "time's up" banner: ⏱ หมดเวลา ········ 25 นาที
+    /// USB banner:  [icon] แฟลชไดรฟ์ ·········· SanDisk Ultra
+    ///                                         64 GB · USB 3
+    fn draw_usb_banner(&self, w: f64, g: Geometry, a: f64, plugged: bool, info: Option<&usb::Info>) {
+        let Some(info) = info.filter(|_| a > 0.0) else { return };
+        let nh = g.notch_h;
+        let side = (w - g.notch_w) / 2.0;
+        // each half drifts out from the notch while it fades in
+        let d = (1.0 - a).powi(2) * 14.0;
+        let col = if plugged { (0.45, 0.72, 1.0) } else { (1.0, 1.0, 1.0) };
+        if let Some(i) = self.symbol(info.kind.symbol(), 14.0, (col.0, col.1, col.2, if plugged { 1.0 } else { 0.55 })) {
+            draw_centered(&i, rect(12.0 + d, 0.0, 24.0, nh), a, 1.0);
+        }
+        let label = if plugged { info.kind.label().to_string() } else { format!("ถอด{}แล้ว", info.kind.label()) };
+        draw_text(&label, rect(40.0 + d, (nh - 17.0) / 2.0, side - 46.0, 17.0), &font(13.0, unsafe { NSFontWeightSemibold }), &white(if plugged { a } else { 0.75 * a }), NSTextAlignment::Left);
+        // right wing: name, with size / maker underneath when there's room
+        let name = if info.name.is_empty() { info.kind.label().to_string() } else { info.name.clone() };
+        let x = w - side + 8.0 - d;
+        let tw = side - 22.0;
+        if info.detail.is_empty() || nh < 30.0 {
+            let one = if info.detail.is_empty() { name } else { format!("{name} · {}", info.detail) };
+            draw_text(&one, rect(x, (nh - 16.0) / 2.0, tw, 16.0), &font(12.5, unsafe { NSFontWeightMedium }), &white(0.9 * a), NSTextAlignment::Right);
+        } else {
+            draw_text(&name, rect(x, nh / 2.0 - 15.0, tw, 15.0), &font(12.0, unsafe { NSFontWeightSemibold }), &white(0.92 * a), NSTextAlignment::Right);
+            // the details come in a beat later
+            let a2 = ((a - 0.35) / 0.65).clamp(0.0, 1.0);
+            draw_text(&info.detail, rect(x, nh / 2.0 + 0.5, tw, 14.0), &font(10.5, 0.0), &white(0.55 * a2), NSTextAlignment::Right);
+        }
+    }
+
     fn draw_timer_banner(&self, w: f64, g: Geometry, a: f64, minutes: u32) {
         if a <= 0.0 {
             return;
@@ -4377,6 +4742,196 @@ impl NotchView {
                 draw_text(&ago, right, &font(11.0, 0.0), &white(0.35 * a), NSTextAlignment::Right);
             }
         }
+    }
+
+    fn open_folder(&self, root: std::path::PathBuf, root_name: String, path: std::path::PathBuf) {
+        let entries = drives::list(&path);
+        let mut st = self.ivars().state.borrow_mut();
+        st.browse = Some(std::rc::Rc::new(Browse { root, root_name, path, entries }));
+        st.drive_scroll = 0.0;
+        st.drive_hover = None;
+    }
+
+    fn drives_click(&self, p: NSPoint) {
+        let w = self.inner_width();
+        let (top, browse, vols, scroll) = {
+            let st = self.ivars().state.borrow();
+            (st.geo.notch_h, st.browse.clone(), st.drives.clone(), st.drive_scroll)
+        };
+        match browse {
+            Some(b) => {
+                if contains(browse_back_rect(top), p) {
+                    // up one folder; from the drive's top level back to the list
+                    if b.path == b.root {
+                        let mut st = self.ivars().state.borrow_mut();
+                        st.browse = None;
+                        st.drive_scroll = 0.0;
+                    } else if let Some(parent) = b.path.parent() {
+                        self.open_folder(b.root.clone(), b.root_name.clone(), parent.to_path_buf());
+                    }
+                } else if contains(finder_rect(w, top), p) {
+                    let url = NSURL::fileURLWithPath(&NSString::from_str(&b.path.to_string_lossy()));
+                    NSWorkspace::sharedWorkspace().openURL(&url);
+                } else if contains(drives_area(w, top, true), p) {
+                    if let Ok(entries) = &b.entries {
+                        if let Some(i) = file_rows(w, top, entries.len(), scroll).iter().position(|r| contains(*r, p)) {
+                            let e = entries[i].clone();
+                            if e.is_dir {
+                                self.open_folder(b.root.clone(), b.root_name.clone(), e.path);
+                            } else {
+                                let url = NSURL::fileURLWithPath(&NSString::from_str(&e.path.to_string_lossy()));
+                                NSWorkspace::sharedWorkspace().openURL(&url);
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                if !contains(drives_area(w, top, false), p) {
+                    return;
+                }
+                let rows = vol_rows(w, top, vols.len(), scroll);
+                let Some(i) = rows.iter().position(|r| contains(*r, p)) else { return };
+                let v = vols[i].clone();
+                if v.ejectable && contains(eject_rect(rows[i]), p) {
+                    let mut st = self.ivars().state.borrow_mut();
+                    if st.ejecting.is_none() {
+                        let (tx, rx) = mpsc::channel();
+                        let path = v.path.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(drives::eject(&path));
+                        });
+                        st.ejecting = Some(v.path);
+                        st.eject_rx = Some(rx);
+                    }
+                } else {
+                    self.open_folder(v.path.clone(), v.name.clone(), v.path);
+                }
+            }
+        }
+        self.relayout();
+        self.setNeedsDisplay(true);
+    }
+
+    fn scroll_drives(&self, dy: f64) {
+        let mut st = self.ivars().state.borrow_mut();
+        let (rows, row_h, view_h) = match &st.browse {
+            Some(b) => (b.entries.as_ref().map(|e| e.len()).unwrap_or(0), FILE_ROW, DRIVES_BODY_H - 52.0),
+            None => (st.drives.len(), VOL_ROW, DRIVES_BODY_H - 40.0),
+        };
+        let max = (rows as f64 * row_h - view_h).max(0.0);
+        st.drive_scroll = (st.drive_scroll - dy).clamp(0.0, max);
+        drop(st);
+        self.setNeedsDisplay(true);
+    }
+
+    fn draw_drives(&self, f: &Frame, w: f64, a: f64) {
+        let top = f.geo.notch_h;
+        let ws = NSWorkspace::sharedWorkspace();
+        let blue = (CC_BLUE.0 + 0.25, CC_BLUE.1 + 0.2, 1.0);
+        let Some(b) = &f.browse else {
+            // ---- volume list ----
+            draw_text("ที่เก็บข้อมูล", rect(PAD, top + 9.0, 200.0, 16.0), &font(12.0, unsafe { NSFontWeightMedium }), &white(0.5 * a), NSTextAlignment::Left);
+            if let Some(m) = &f.drive_msg {
+                draw_text(m, rect(PAD + 120.0, top + 9.0, w - 2.0 * PAD - 120.0, 16.0), &font(11.5, unsafe { NSFontWeightMedium }), &rgb(CHARGE_GREEN, a), NSTextAlignment::Right);
+            }
+            let area = drives_area(w, top, false);
+            NSGraphicsContext::saveGraphicsState_class();
+            NSBezierPath::clipRect(area);
+            for (i, r) in vol_rows(w, top, f.drives.len(), f.drive_scroll).iter().enumerate() {
+                if r.origin.y > area.origin.y + area.size.height || r.origin.y + r.size.height < area.origin.y {
+                    continue;
+                }
+                let v = &f.drives[i];
+                if f.drive_hover == Some(i) {
+                    fill_round(*r, 10.0, &white(0.07 * a));
+                }
+                let icon = ws.iconForFile(&NSString::from_str(&v.path.to_string_lossy()));
+                draw_image(&icon, rect(r.origin.x + 8.0, r.origin.y + (r.size.height - 32.0) / 2.0, 32.0, 32.0), NSRect::ZERO, a);
+                let tx = r.origin.x + 50.0;
+                let right_pad = if v.ejectable { 46.0 } else { 12.0 };
+                let tw = r.size.width - 50.0 - right_pad;
+                draw_text(&v.name, rect(tx, r.origin.y + 5.0, tw * 0.6, 17.0), &font(13.0, unsafe { NSFontWeightSemibold }), &white(a), NSTextAlignment::Left);
+                let eject_busy = f.ejecting.as_ref() == Some(&v.path);
+                let info = if eject_busy {
+                    "กำลังนำออก…".to_string()
+                } else {
+                    format!("เหลือ {} จาก {}", drives::size(v.free), drives::size(v.total))
+                };
+                draw_text(&info, rect(tx + tw * 0.4, r.origin.y + 6.0, tw * 0.6, 15.0), &font(11.0, 0.0), &white(0.55 * a), NSTextAlignment::Right);
+                // capacity bar
+                let used = 1.0 - (v.free as f64 / v.total.max(1) as f64);
+                let free_ratio = 1.0 - used;
+                let col = if free_ratio < 0.1 { LOW_RED } else if free_ratio < 0.2 { TIMER_ORANGE } else { blue };
+                let bar = rect(tx, r.origin.y + 28.0, tw, 6.0);
+                fill_round(bar, 3.0, &white(0.14 * a));
+                fill_round(rect(bar.origin.x, bar.origin.y, (bar.size.width * used).max(6.0), bar.size.height), 3.0, &rgb(col, a));
+                if v.ejectable {
+                    let e = eject_rect(*r);
+                    fill_circle(center(e), 13.0, &white(if f.drive_hover == Some(i) { 0.16 } else { 0.09 } * a));
+                    if let Some(img) = self.symbol("eject.fill", 11.0, (1.0, 1.0, 1.0, if eject_busy { 0.35 } else { 0.9 })) {
+                        draw_centered(&img, e, a, 1.0);
+                    }
+                }
+            }
+            NSGraphicsContext::restoreGraphicsState_class();
+            if f.drives.is_empty() {
+                draw_text("ไม่พบไดรฟ์", rect(0.0, top + 100.0, w, 18.0), &font(13.0, 0.0), &white(0.45 * a), NSTextAlignment::Center);
+            }
+            return;
+        };
+        // ---- file browser ----
+        let back = browse_back_rect(top);
+        if let Some(i) = self.symbol("chevron.left", 14.0, (1.0, 1.0, 1.0, 0.8)) {
+            draw_centered(&i, back, a, 1.0);
+        }
+        let title = if b.path == b.root {
+            b.root_name.clone()
+        } else {
+            b.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        };
+        let fin = finder_rect(w, top);
+        let tx = back.origin.x + back.size.width + 4.0;
+        draw_text(&title, rect(tx, top + 11.0, fin.origin.x - tx - 12.0, 19.0), &font(14.0, unsafe { NSFontWeightBold }), &white(a), NSTextAlignment::Left);
+        fill_round(fin, fin.size.height / 2.0, &white(0.1 * a));
+        draw_text("เปิดใน Finder", rect(fin.origin.x, fin.origin.y + 5.0, fin.size.width, 15.0), &font(11.5, unsafe { NSFontWeightMedium }), &white(0.85 * a), NSTextAlignment::Center);
+        white(0.08 * a).setFill();
+        NSBezierPath::fillRect(rect(PAD - 6.0, top + 39.0, w - 2.0 * PAD + 12.0, 1.0));
+        let area = drives_area(w, top, true);
+        let entries = match &b.entries {
+            Ok(e) => e,
+            Err(msg) => {
+                draw_text(msg, rect(0.0, top + 110.0, w, 18.0), &font(13.0, 0.0), &white(0.5 * a), NSTextAlignment::Center);
+                return;
+            }
+        };
+        if entries.is_empty() {
+            draw_text("โฟลเดอร์ว่าง", rect(0.0, top + 110.0, w, 18.0), &font(13.0, 0.0), &white(0.45 * a), NSTextAlignment::Center);
+            return;
+        }
+        NSGraphicsContext::saveGraphicsState_class();
+        NSBezierPath::clipRect(area);
+        for (i, r) in file_rows(w, top, entries.len(), f.drive_scroll).iter().enumerate() {
+            if r.origin.y > area.origin.y + area.size.height || r.origin.y + r.size.height < area.origin.y {
+                continue;
+            }
+            let e = &entries[i];
+            if f.drive_hover == Some(i) {
+                fill_round(*r, 8.0, &white(0.07 * a));
+            }
+            let icon = ws.iconForFile(&NSString::from_str(&e.path.to_string_lossy()));
+            draw_image(&icon, rect(r.origin.x + 8.0, r.origin.y + (r.size.height - 20.0) / 2.0, 20.0, 20.0), NSRect::ZERO, a);
+            let ty = r.origin.y + (r.size.height - 16.0) / 2.0;
+            draw_text(&e.name, rect(r.origin.x + 36.0, ty, r.size.width - 36.0 - 110.0, 16.0), &font(12.5, 0.0), &white(0.9 * a), NSTextAlignment::Left);
+            if e.is_dir {
+                if let Some(c) = self.symbol("chevron.right", 10.0, (1.0, 1.0, 1.0, 0.4)) {
+                    draw_centered(&c, rect(r.origin.x + r.size.width - 26.0, r.origin.y, 18.0, r.size.height), a, 1.0);
+                }
+            } else {
+                draw_text(&drives::size(e.size), rect(r.origin.x + r.size.width - 110.0, ty + 1.0, 100.0, 15.0), &font(11.0, 0.0), &white(0.45 * a), NSTextAlignment::Right);
+            }
+        }
+        NSGraphicsContext::restoreGraphicsState_class();
     }
 
     fn clip_click(&self, p: NSPoint) {
@@ -4873,6 +5428,70 @@ impl NotchView {
                 &white(0.6 * a),
                 NSTextAlignment::Right,
             );
+        }
+        self.draw_speed_row(f, w, a);
+    }
+
+    /// "↓ 2.4 MB/s  ↑ 180 KB/s" live, and the speed-test button / result.
+    fn draw_speed_row(&self, f: &Frame, w: f64, a: f64) {
+        let (row, btn) = speed_row(w, f.geo.notch_h);
+        fill_round(row, 10.0, &white(0.06 * a));
+        let num = NSFont::monospacedDigitSystemFontOfSize_weight(12.0, unsafe { NSFontWeightSemibold });
+        let small = font(10.5, unsafe { NSFontWeightMedium });
+        let cy = row.origin.y + (row.size.height - 15.0) / 2.0;
+        let green = (0.35, 0.85, 0.5);
+        let blue = (CC_BLUE.0 + 0.3, CC_BLUE.1 + 0.2, 1.0);
+        // live
+        let mut x = row.origin.x + 10.0;
+        draw_text("กำลังใช้", rect(x, cy + 1.0, 50.0, 14.0), &small, &white(0.45 * a), NSTextAlignment::Left);
+        x += 50.0;
+        let (d, u) = f.sys.map(|s| (s.net_down, s.net_up)).unwrap_or((0.0, 0.0));
+        for (icon, v, col) in [("arrow.down", d, green), ("arrow.up", u, blue)] {
+            if let Some(i) = self.symbol(icon, 10.0, (col.0, col.1, col.2, 1.0)) {
+                draw_centered(&i, rect(x, row.origin.y, 12.0, row.size.height), a, 1.0);
+            }
+            draw_text(&netspeed::rate(v), rect(x + 14.0, cy, 80.0, 15.0), &num, &white(0.9 * a), NSTextAlignment::Left);
+            x += 94.0;
+        }
+        // test button
+        let running = f.speed_since.map(|t| t.elapsed().as_secs());
+        let btn_bg = if running.is_some() { white(0.08 * a) } else { rgb(CC_BLUE, a) };
+        fill_round(btn, btn.size.height / 2.0, &btn_bg);
+        let label = match running {
+            Some(s) => format!("กำลังวัด… {s} วิ"),
+            None if f.speed.is_some() => "วัดอีกครั้ง".into(),
+            None => "ทดสอบความเร็ว".into(),
+        };
+        draw_text(&label, rect(btn.origin.x, btn.origin.y + 5.0, btn.size.width, 15.0), &font(11.5, unsafe { NSFontWeightSemibold }), &white(if running.is_some() { 0.6 } else { 1.0 } * a), NSTextAlignment::Center);
+        // last result, between the live numbers and the button
+        let rx = x + 8.0;
+        let rw = btn.origin.x - 10.0 - rx;
+        match &f.speed {
+            Some(Ok(r)) if rw > 60.0 => {
+                let mut parts = vec![(format!("↓ {}", netspeed::mbps(r.down)), green), (format!("↑ {}", netspeed::mbps(r.up)), blue)];
+                if let Some(p) = r.ping {
+                    parts.push((format!("ping {p:.0} ms"), (0.75, 0.75, 0.75)));
+                }
+                // right-aligned against the button; ping goes first if it won't fit
+                let fit = |parts: &[(String, (f64, f64, f64))]| {
+                    parts.iter().map(|(t, _)| text_width(t, &num)).sum::<f64>() + 12.0 * (parts.len() as f64 - 1.0)
+                };
+                while parts.len() > 2 && fit(&parts) > btn.origin.x - 12.0 - (rx + 44.0) {
+                    parts.pop();
+                }
+                let widths: Vec<f64> = parts.iter().map(|(t, _)| text_width(t, &num)).collect();
+                let total = fit(&parts);
+                let mut px = (btn.origin.x - 12.0 - total).max(rx + 44.0);
+                draw_text("เร็วสุด", rect(px - 44.0, cy + 1.0, 40.0, 14.0), &small, &white(0.45 * a), NSTextAlignment::Left);
+                for ((t, col), tw) in parts.iter().zip(widths) {
+                    draw_text(t, rect(px, cy, tw + 2.0, 15.0), &num, &rgb(*col, a), NSTextAlignment::Left);
+                    px += tw + 12.0;
+                }
+            }
+            Some(Err(e)) if rw > 60.0 => {
+                draw_text(e, rect(rx, cy + 1.0, rw, 14.0), &small, &rgb(LOW_RED, a), NSTextAlignment::Right);
+            }
+            _ => {}
         }
     }
 
@@ -5508,6 +6127,12 @@ fn snapshot(mtm: MainThreadMarker, dir: &str) {
         ("timer", true, None, true, Page::Timer),
         ("timer-collapsed", false, None, true, Page::Music),
         ("timerdone", false, None, true, Page::Music),
+        ("usb", false, None, true, Page::Music),
+        ("usb-t1", false, None, true, Page::Music),
+        ("usb-t2", false, None, true, Page::Music),
+        ("usb-out", false, None, true, Page::Music),
+        ("drives", true, None, true, Page::Drives),
+        ("drives-browse", true, None, true, Page::Drives),
         ("clipboard", true, Some(Btn::Tab(Page::Music)), true, Page::Clipboard),
     ] {
         {
@@ -5583,6 +6208,41 @@ fn snapshot(mtm: MainThreadMarker, dir: &str) {
                 st.queue_scroll = 0.0;
                 st.queue_hover = Some(3);
             }
+            st.usb_info = match name {
+                "usb" | "usb-t1" | "usb-t2" => Some(usb::Info { kind: usb::Kind::FlashDrive, name: "Ultra Fit".into(), detail: "SanDisk · 61.53 GB".into() }),
+                "usb-out" => Some(usb::Info { kind: usb::Kind::Phone, name: "Pixel 9".into(), detail: "Google".into() }),
+                _ => None,
+            };
+            if let Some(info) = st.usb_info.clone() {
+                st.usb_wing = usb_wing(&info, name != "usb-out");
+            }
+            if name == "controls" {
+                let mut x = st.sys.unwrap_or_else(sysinfo::current);
+                x.net_down = 2_430_000.0;
+                x.net_up = 182_000.0;
+                st.sys = Some(x);
+                st.speed = Some(Ok(netspeed::TestResult { down: 312_400_000.0, up: 45_200_000.0, ping: Some(18.0) }));
+            }
+            if name.starts_with("drives") {
+                // demo drive: a folder of made-up files under the scratch HOME
+                let root = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("NotchDemo/USB");
+                for d in ["รูปทริปเชียงใหม่", "งานนำเสนอ", "เพลง"] {
+                    let _ = std::fs::create_dir_all(root.join(d));
+                }
+                for (f, n) in [("รายงานประจำปี.pdf", 2_400_000usize), ("budget-2026.xlsx", 86_000), ("demo.mp4", 3_100_000), ("notes.txt", 1_200)] {
+                    let _ = std::fs::write(root.join(f), vec![0u8; n]);
+                }
+                st.drives = vec![
+                    drives::Volume { name: "Macintosh HD".into(), path: "/".into(), total: 494_384_795_648, free: 320_775_261_683, ejectable: false, internal: true },
+                    drives::Volume { name: "USB".into(), path: root.clone(), total: 61_530_000_000, free: 48_920_000_000, ejectable: true, internal: false },
+                ];
+                st.drives_at = Some(Instant::now() + std::time::Duration::from_secs(3600));
+                st.drive_hover = Some(1);
+                if name == "drives-browse" {
+                    st.browse = Some(std::rc::Rc::new(Browse { root: root.clone(), root_name: "USB".into(), path: root.clone(), entries: drives::list(&root) }));
+                    st.drive_hover = Some(1);
+                }
+            }
             if name == "mirror" {
                 st.airplay = vec!["Apple TV ห้องนั่งเล่น".into(), "Samsung 7 Series (55)".into(), "LG OLED ห้องนอน".into()];
                 st.scanning = false;
@@ -5634,6 +6294,10 @@ fn snapshot(mtm: MainThreadMarker, dir: &str) {
                 "volume" => Some((Banner::Volume(0.62, false, -1), ago(800), ago(800))),
                 "brightness" => Some((Banner::Brightness(0.35, 1), ago(800), ago(800))),
                 "timerdone" => Some((Banner::TimerDone(25), ago(800), ago(800))),
+                "usb" => Some((Banner::Usb(true), ago(1500), ago(1500))),
+                "usb-t1" => Some((Banner::Usb(true), ago(550), ago(550))),
+                "usb-t2" => Some((Banner::Usb(true), ago(800), ago(800))),
+                "usb-out" => Some((Banner::Usb(false), ago(800), ago(800))),
                 _ => None,
             };
             st.expanded = expanded;
@@ -5802,6 +6466,9 @@ fn new_state(
         wings: false,
         sys: None,
         sys_rx,
+        speed: None,
+        speed_since: None,
+        speed_rx: None,
         ask_tx,
         ask_rx,
         ask_session: None,
@@ -5810,6 +6477,7 @@ fn new_state(
         ask_pending: false,
         ask_field: None,
         ask_view: None,
+        ask_copy: None,
         shelf: shelf::load(),
         drop_to_shelf: false,
         shelf_press: None,
@@ -5840,10 +6508,22 @@ fn new_state(
         timer_last: 25,
         timer_shown: -1,
         timer_done: None,
+        usb_info: None,
+        usb_wing: USB_WING,
+        usb_until: None,
         clip: Vec::new(),
         clip_change: clip::change_count(),
         clip_hover: None,
         clip_copied: None,
+        drives: Vec::new(),
+        browse: None,
+        drive_scroll: 0.0,
+        drive_hover: None,
+        drives_at: None,
+        drive_msg: None,
+        ejecting: None,
+        eject_rx: None,
+        open_drive_next: false,
         low_warned: 100,
         on_ac: power::on_ac(),
         expanded: false,
@@ -5880,6 +6560,16 @@ fn main() {
     }
     if let Some(i) = args.iter().position(|a| a == "--hook") {
         status::handle_hook(args.get(i + 1).map(String::as_str).unwrap_or(""));
+        return;
+    }
+    if std::env::args().any(|a| a == "--usb") {
+        let l = usb::list();
+        if l.is_empty() {
+            println!("(ไม่มีอุปกรณ์ USB เสียบอยู่ — ไม่นับ hub)");
+        }
+        for i in l {
+            println!("{}  ·  {}  ·  {}", i.kind.label(), if i.name.is_empty() { "-" } else { &i.name }, i.detail);
+        }
         return;
     }
     if std::env::args().any(|a| a == "--scan") {
@@ -5969,6 +6659,7 @@ fn main() {
     }
 
     power::watch();
+    usb::watch();
 
     // Click anywhere outside the island (in another app, on the desktop, …)
     // → close it. A global monitor only sees events aimed at *other* apps, so

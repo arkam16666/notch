@@ -23,6 +23,7 @@ pub struct Config {
     pub tab_weather: bool,
     pub tab_camera: bool,
     pub tab_controls: bool,
+    pub tab_drives: bool,
     // collapsed island
     pub hover_bounce: bool,
     pub claude_status: bool,
@@ -34,6 +35,7 @@ pub struct Config {
     pub banner_charging: bool,
     pub banner_low_battery: bool,
     pub banner_levels: bool,
+    pub banner_usb: bool,
     // expanded island
     pub sysbar: bool,
     pub battery: bool,
@@ -60,6 +62,7 @@ impl Default for Config {
             tab_weather: true,
             tab_camera: true,
             tab_controls: true,
+            tab_drives: true,
             hover_bounce: true,
             claude_status: true,
             camera_dot: true,
@@ -68,6 +71,7 @@ impl Default for Config {
             banner_charging: true,
             banner_low_battery: true,
             banner_levels: true,
+            banner_usb: true,
             sysbar: true,
             battery: true,
             rgb_border: true,
@@ -80,7 +84,7 @@ impl Default for Config {
 
 /// Every boolean setting, by JSON key (the settings app builds its
 /// checkboxes from this, so the two never drift apart).
-pub const BOOL_KEYS: [&str; 19] = [
+pub const BOOL_KEYS: [&str; 21] = [
     "notch_enabled",
     "tab_music",
     "tab_claude",
@@ -90,6 +94,7 @@ pub const BOOL_KEYS: [&str; 19] = [
     "tab_weather",
     "tab_camera",
     "tab_controls",
+    "tab_drives",
     "hover_bounce",
     "claude_status",
     "camera_dot",
@@ -97,6 +102,7 @@ pub const BOOL_KEYS: [&str; 19] = [
     "banner_charging",
     "banner_low_battery",
     "banner_levels",
+    "banner_usb",
     "sysbar",
     "battery",
     "rgb_border",
@@ -124,6 +130,7 @@ impl Config {
             "tab_weather" => &mut self.tab_weather,
             "tab_camera" => &mut self.tab_camera,
             "tab_controls" => &mut self.tab_controls,
+            "tab_drives" => &mut self.tab_drives,
             "hover_bounce" => &mut self.hover_bounce,
             "claude_status" => &mut self.claude_status,
             "camera_dot" => &mut self.camera_dot,
@@ -131,6 +138,7 @@ impl Config {
             "banner_charging" => &mut self.banner_charging,
             "banner_low_battery" => &mut self.banner_low_battery,
             "banner_levels" => &mut self.banner_levels,
+            "banner_usb" => &mut self.banner_usb,
             "sysbar" => &mut self.sysbar,
             "battery" => &mut self.battery,
             "rgb_border" => &mut self.rgb_border,

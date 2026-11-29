@@ -324,7 +324,7 @@ fn build_window(target: &Target, mtm: MainThreadMarker) -> Retained<NSWindow> {
     l.put(Retained::into_super(Retained::into_super(sub)), MARGIN, l.y, W - 2.0 * MARGIN, 18.0);
     l.y += 18.0;
 
-    l.section("แท็บที่แสดงตอนขยาย", 4.0, |l, top| {
+    l.section("แท็บที่แสดงตอนขยาย", 5.0, |l, top| {
         let tabs = [
             ("♪  เพลง", "tab_music"),
             ("✦  Claude", "tab_claude"),
@@ -334,9 +334,10 @@ fn build_window(target: &Target, mtm: MainThreadMarker) -> Retained<NSWindow> {
             ("อากาศ", "tab_weather"),
             ("กล้อง (กระจก)", "tab_camera"),
             ("ควบคุม", "tab_controls"),
+            ("ที่เก็บข้อมูล", "tab_drives"),
         ];
         for (i, (t, k)) in tabs.iter().enumerate() {
-            let (col, row) = (i / 4, i % 4);
+            let (col, row) = (i / 5, i % 5);
             l.checkbox(t, k, inner_x + col as f64 * half, top + row as f64 * ROW, half);
         }
     });
@@ -362,10 +363,11 @@ fn build_window(target: &Target, mtm: MainThreadMarker) -> Retained<NSWindow> {
         l.put(Retained::into_super(Retained::into_super(Retained::into_super(pop))), inner_x + inner_w - 130.0, top + 4.0 * ROW, 130.0, ROW);
     });
 
-    l.section("แถบแจ้งเตือน", 3.0, |l, top| {
+    l.section("แถบแจ้งเตือน", 4.0, |l, top| {
         l.checkbox("ตอนเสียบสายชาร์จ", "banner_charging", inner_x, top, inner_w);
         l.checkbox("แบตเหลือน้อย (20% และ 10%)", "banner_low_battery", inner_x, top + ROW, inner_w);
         l.checkbox("ปรับเสียง / ความสว่าง", "banner_levels", inner_x, top + 2.0 * ROW, inner_w);
+        l.checkbox("เสียบ / ถอด USB (บอกว่าเป็นแฟลชไดรฟ์, มือถือ, คีย์บอร์ด …)", "banner_usb", inner_x, top + 3.0 * ROW, inner_w);
     });
 
     l.section("มุมขวาบนตอนขยาย", 1.0, |l, top| {
@@ -471,6 +473,17 @@ fn main_menu(mtm: MainThreadMarker) -> Retained<NSMenu> {
     app_menu.addItem(&item("ปิดการตั้งค่า", sel!(performClose:), "q"));
     app_item.setSubmenu(Some(&app_menu));
     bar.addItem(&app_item);
+    // Edit menu: without it ⌘C / ⌘V / ⌘X / ⌘A do nothing — in the ask field
+    // and the answer on the Claude page as much as in the settings window.
+    // (Notch shows no menu bar, but key equivalents still go through here.)
+    let edit_item = NSMenuItem::new(mtm);
+    let edit = NSMenu::initWithTitle(NSMenu::alloc(mtm), &ns("แก้ไข"));
+    edit.addItem(&item("ตัด", sel!(cut:), "x"));
+    edit.addItem(&item("คัดลอก", sel!(copy:), "c"));
+    edit.addItem(&item("วาง", sel!(paste:), "v"));
+    edit.addItem(&item("เลือกทั้งหมด", sel!(selectAll:), "a"));
+    edit_item.setSubmenu(Some(&edit));
+    bar.addItem(&edit_item);
     bar
 }
 

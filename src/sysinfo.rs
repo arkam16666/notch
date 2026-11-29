@@ -22,6 +22,9 @@ pub struct Stats {
     pub mem_total: u64,
     /// °C
     pub temp: Option<f64>,
+    /// internet traffic right now, bytes/s
+    pub net_down: f64,
+    pub net_up: f64,
 }
 
 // ---------------------------------------------------------------- Mach / sysctl
@@ -196,15 +199,26 @@ fn cpu_temp() -> Option<f64> {
 
 pub fn current() -> Stats {
     let (mem_used, mem_total) = memory();
-    Stats { cpu: cpu_usage(), mem_used, mem_total, temp: cpu_temp() }
+    let (net_down, net_up) = crate::netspeed::rates();
+    Stats { cpu: cpu_usage(), mem_used, mem_total, temp: cpu_temp(), net_down, net_up }
 }
 
-/// Background loop: sample every 2 s (cheap: no subprocesses).
+/// Background loop (cheap: no subprocesses): network speed every second,
+/// CPU / memory / temperature every other second.
 pub fn run(tx: Sender<Stats>) {
-    cpu_usage(); // prime the delta
-    loop {
-        std::thread::sleep(Duration::from_secs(2));
-        if tx.send(current()).is_err() {
+    cpu_usage(); // prime the deltas
+    crate::netspeed::rates();
+    let mut last = current();
+    for n in 1u64.. {
+        std::thread::sleep(Duration::from_secs(1));
+        if n % 2 == 0 {
+            last = current();
+        } else {
+            let (d, u) = crate::netspeed::rates();
+            last.net_down = d;
+            last.net_up = u;
+        }
+        if tx.send(last).is_err() {
             return;
         }
     }
