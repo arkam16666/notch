@@ -17,6 +17,8 @@ pub enum Event {
     Battery(u8, bool),
     /// text copied somewhere
     Copied(String),
+    /// internet traffic, bytes/s (down, up) — every second
+    Net(f64, f64),
 }
 
 // ------------------------------------------------------------------ volume
@@ -110,6 +112,12 @@ fn poll(tx: Sender<Event>) {
                 }
             }
             last_b = Some(b);
+        }
+        if n % 5 == 0 {
+            let (d, u) = crate::netspeed::rates();
+            if tx.send(Event::Net(d, u)).is_err() {
+                return;
+            }
         }
         if n % 25 == 0 {
             if let Some((p, c)) = battery() {

@@ -107,22 +107,7 @@ pub fn list(dir: &Path) -> Result<Vec<Entry>, String> {
     Ok(v)
 }
 
-/// Exact size the way Finder writes it (decimal units): "63.86 GB",
-/// "494.38 GB", "1.2 TB" stays "1.20 TB", files "2.4 MB" / "86 KB".
-pub fn size(bytes: u64) -> String {
-    let b = bytes as f64;
-    if b >= 1e12 {
-        format!("{:.2} TB", b / 1e12)
-    } else if b >= 1e9 {
-        format!("{:.2} GB", b / 1e9)
-    } else if b >= 1e6 {
-        format!("{:.1} MB", b / 1e6)
-    } else if b >= 1e3 {
-        format!("{} KB", (b / 1e3).round() as u64)
-    } else {
-        format!("{bytes} ไบต์")
-    }
-}
+pub use crate::usb_kind::size;
 
 /// Eject in the background (Finder's way: `diskutil eject`). Ok(()) or the
 /// message diskutil printed (e.g. a file is still open).

@@ -18,8 +18,8 @@ use gtk::{cairo, gdk, glib};
 use gtk4_layer_shell::{Edge, KeyboardMode, Layer, LayerShell};
 
 use crate::draw::{self, WIN_H, WIN_W};
-use crate::model::{Art, Banner, Detail, Hit, Model, Page, Timer, TIMER_PRESETS};
-use crate::{claude_api, config, mpris, net, status, sys};
+use crate::model::{Art, Banner, Browse, Detail, Hit, Model, Page, Timer, TIMER_PRESETS};
+use crate::{claude_api, config, drives, mpris, net, netspeed, status, sys, usb};
 
 struct Channels {
     mpris_rx: Receiver<mpris::Msg>,
@@ -30,6 +30,7 @@ struct Channels {
     sys_rx: Receiver<sys::Event>,
     net_tx: Sender<net::Req>,
     net_rx: Receiver<net::Resp>,
+    usb_rx: Receiver<usb::Event>,
 }
 
 struct App {
@@ -55,6 +56,28 @@ struct App {
     /// see-through full-screen window under the open island: a click on it
     /// (anywhere outside the island) closes the island
     catcher: RefCell<Option<gtk::Window>>,
+    /// background jobs started from the island
+    speed_rx: RefCell<Option<Receiver<Result<netspeed::TestResult, String>>>>,
+    eject_rx: RefCell<Option<Receiver<Result<(), String>>>>,
+    /// last volume refresh (every 2 s while the storage page is open)
+    drives_at: RefCell<Option<Instant>>,
+    /// a drive's USB banner was clicked: open it once it's mounted
+    open_drive_next: RefCell<Option<Instant>>,
+}
+
+/// Show a folder in the storage page's browser.
+fn open_folder(m: &mut Model, root: std::path::PathBuf, root_name: String, path: std::path::PathBuf) {
+    let entries = drives::list(&path);
+    m.browse = Some(Browse { root, root_name, path, entries });
+    m.drive_scroll = 0.0;
+}
+
+/// Open a file or folder with the desktop's default app.
+fn launch(path: &std::path::Path) {
+    let uri = gtk::gio::File::for_path(path).uri();
+    if gtk::gio::AppInfo::launch_default_for_uri(&uri, None::<&gtk::gio::AppLaunchContext>).is_err() {
+        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+    }
 }
 
 pub fn run(args: Vec<String>) {
@@ -179,10 +202,12 @@ fn build(app: &gtk::Application) {
     let (net_resp_tx, net_rx) = mpsc::channel();
     std::thread::spawn(move || net::run(net_req_rx, net_resp_tx));
     let _ = net_tx.send(net::Req::ListSinks);
+    let (usb_tx, usb_rx) = mpsc::channel();
+    std::thread::spawn(move || usb::run(usb_tx));
 
     let me = Rc::new(App {
         model: RefCell::new(Model { battery: sys::battery(), cfg: config::get(), ..Default::default() }),
-        ch: Channels { mpris_rx, mpris_tx, status_rx, limits_rx, limits_poke, sys_rx, net_tx, net_rx },
+        ch: Channels { mpris_rx, mpris_tx, status_rx, limits_rx, limits_poke, sys_rx, net_tx, net_rx, usb_rx },
         area: area.clone(),
         window: window.clone(),
         left_at: RefCell::new(None),
@@ -197,6 +222,10 @@ fn build(app: &gtk::Application) {
         last_poll: RefCell::new(Instant::now()),
         edge: RefCell::new(None),
         catcher: RefCell::new(None),
+        speed_rx: RefCell::new(None),
+        eject_rx: RefCell::new(None),
+        drives_at: RefCell::new(None),
+        open_drive_next: RefCell::new(None),
     });
     // outside-click catcher (needs see-through windows: Wayland, or a
     // compositing X11 — otherwise leaving the island closes it instead)
@@ -318,6 +347,23 @@ fn build(app: &gtk::Application) {
         });
     }
     area.add_controller(drag);
+    // wheel / touchpad: scroll the storage page's lists
+    let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    {
+        let me = me.clone();
+        scroll.connect_scroll(move |_, _, dy| {
+            let mut m = me.model.borrow_mut();
+            if !(m.expanded && m.page == Page::Drives) {
+                return glib::Propagation::Proceed;
+            }
+            let max = draw::drives_max_scroll(&m);
+            m.drive_scroll = (m.drive_scroll + dy * 30.0).clamp(0.0, max);
+            drop(m);
+            me.area.queue_draw();
+            glib::Propagation::Stop
+        });
+    }
+    area.add_controller(scroll);
 
     window.present();
 
@@ -611,6 +657,17 @@ impl App {
         let Some(h) = h else { return };
         let expanded = self.model.borrow().expanded;
         if !expanded {
+            {
+                // a drive was just plugged in: its banner opens the drive
+                let mut m = self.model.borrow_mut();
+                let drive_banner = matches!(m.banner_live(), Some(Banner::Usb(true))) && m.usb_info.as_ref().is_some_and(|i| usb::is_drive(i.kind));
+                if drive_banner && m.cfg.tab_drives {
+                    m.page = Page::Drives;
+                    m.browse = None;
+                    *self.open_drive_next.borrow_mut() = Some(Instant::now());
+                    *self.drives_at.borrow_mut() = None;
+                }
+            }
             return self.set_expanded(true);
         }
         let mut collapse = false;
@@ -625,6 +682,10 @@ impl App {
             // a click on the empty header collapses again
             Hit::Island => collapse = y < 36.0,
             Hit::Tab(p) => {
+                if p == Page::Drives && m.page != Page::Drives {
+                    *self.drives_at.borrow_mut() = None;
+                    m.drive_scroll = 0.0;
+                }
                 m.page = p;
                 if p == Page::Claude {
                     let _ = self.ch.limits_poke.send(());
@@ -763,6 +824,60 @@ impl App {
                         x.current = x.name == s.name;
                     }
                     let _ = self.ch.net_tx.send(net::Req::SetSink(s.name));
+                }
+            }
+            Hit::Vol(i) => {
+                if let Some(v) = m.drives.get(i).cloned() {
+                    open_folder(&mut m, v.path.clone(), v.name, v.path);
+                }
+            }
+            Hit::Eject(i) => {
+                if let Some(v) = m.drives.get(i).cloned() {
+                    if m.ejecting.is_none() {
+                        let (tx, rx) = mpsc::channel();
+                        m.ejecting = Some(v.path.clone());
+                        std::thread::spawn(move || {
+                            let _ = tx.send(drives::eject(&v));
+                        });
+                        *self.eject_rx.borrow_mut() = Some(rx);
+                    }
+                }
+            }
+            Hit::File(i) => {
+                let b = m.browse.clone();
+                if let Some(e) = b.as_ref().and_then(|b| b.entries.as_ref().ok()?.get(i).cloned()) {
+                    let b = b.unwrap();
+                    if e.is_dir {
+                        open_folder(&mut m, b.root, b.root_name, e.path);
+                    } else {
+                        launch(&e.path);
+                    }
+                }
+            }
+            Hit::BrowseBack => {
+                if let Some(b) = m.browse.clone() {
+                    match b.path.parent() {
+                        Some(parent) if b.path != b.root => open_folder(&mut m, b.root.clone(), b.root_name.clone(), parent.to_path_buf()),
+                        _ => {
+                            m.browse = None;
+                            m.drive_scroll = 0.0;
+                        }
+                    }
+                }
+            }
+            Hit::OpenFolder => {
+                if let Some(b) = &m.browse {
+                    launch(&b.path);
+                }
+            }
+            Hit::SpeedTest => {
+                if m.speed_since.is_none() {
+                    let (tx, rx) = mpsc::channel();
+                    std::thread::spawn(move || {
+                        let _ = tx.send(netspeed::speed_test());
+                    });
+                    m.speed_since = Some(Instant::now());
+                    *self.speed_rx.borrow_mut() = Some(rx);
                 }
             }
             Hit::Clip(i) => {
@@ -1095,10 +1210,76 @@ impl App {
                         }
                         m.battery = Some((p, charging));
                     }
+                    sys::Event::Net(d, u) => m.net = (d, u),
                     sys::Event::Copied(text) => {
                         drop(m);
                         self.add_clip(text);
                         m = self.model.borrow_mut();
+                    }
+                }
+            }
+            while let Ok(ev) = self.ch.usb_rx.try_recv() {
+                changed = true;
+                *self.drives_at.borrow_mut() = None; // a disk may have come or gone
+                if !m.cfg.banner_usb {
+                    continue;
+                }
+                let (info, plugged) = match ev {
+                    usb::Event::Plugged(i) => (i, true),
+                    usb::Event::Unplugged(i) => (i, false),
+                };
+                m.usb_w = draw::usb_width(&info, plugged);
+                m.usb_info = Some(info);
+                self.banner(&mut m, Banner::Usb(plugged));
+            }
+            if let Some(r) = self.speed_rx.borrow().as_ref().and_then(|rx| rx.try_recv().ok()) {
+                m.speed = Some(r);
+                m.speed_since = None;
+                changed = true;
+            }
+            if m.speed_since.is_none() {
+                *self.speed_rx.borrow_mut() = None;
+            }
+            let ejected = self.eject_rx.borrow().as_ref().and_then(|rx| rx.try_recv().ok());
+            if let Some(r) = ejected {
+                *self.eject_rx.borrow_mut() = None;
+                let name = m.ejecting.take().and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
+                m.drive_msg = Some((
+                    match r {
+                        Ok(()) => format!("นำ {name} ออกแล้ว ถอดได้เลย"),
+                        Err(e) => e,
+                    },
+                    Instant::now(),
+                ));
+                *self.drives_at.borrow_mut() = None;
+                changed = true;
+            }
+            // storage page: keep the volume list fresh
+            let stale = self.drives_at.borrow().is_none_or(|t| t.elapsed().as_secs_f64() > 2.0);
+            if m.expanded && m.page == Page::Drives && stale {
+                *self.drives_at.borrow_mut() = Some(Instant::now());
+                let v = drives::volumes();
+                if v != m.drives {
+                    m.drives = v;
+                    changed = true;
+                }
+                // banner click: jump into the new drive once it's mounted (≤ 10 s)
+                let want = *self.open_drive_next.borrow();
+                if let Some(since) = want {
+                    if let Some(d) = m.drives.iter().rev().find(|d| d.ejectable).cloned() {
+                        open_folder(&mut m, d.path.clone(), d.name, d.path);
+                        *self.open_drive_next.borrow_mut() = None;
+                        changed = true;
+                    } else if since.elapsed().as_secs_f64() > 10.0 {
+                        *self.open_drive_next.borrow_mut() = None;
+                    }
+                }
+                // the drive being browsed went away
+                if let Some(b) = &m.browse {
+                    if !m.drives.iter().any(|d| d.path == b.root) {
+                        m.browse = None;
+                        m.drive_scroll = 0.0;
+                        changed = true;
                     }
                 }
             }
@@ -1175,9 +1356,17 @@ impl App {
             || m.claude_busy()
             || m.timer.is_some()
             || m.banner.is_some()
+            || m.speed_since.is_some()
             || m.clip_copied.is_some_and(|t| t.elapsed().as_secs_f64() < 1.6);
+        // the USB banner glides in and out: full frame rate while it moves
+        let usb_moving = m.banner.is_some_and(|(b, at)| {
+            let age = at.elapsed().as_secs_f64();
+            matches!(b, Banner::Usb(_)) && (age < 1.6 || age > b.secs() - 0.8)
+        });
         let since = self.last_draw.borrow().elapsed().as_secs_f64();
-        let period = if glow {
+        let period = if usb_moving {
+            0.016
+        } else if glow {
             0.033
         } else if m.wings() && !m.expanded && m.track.as_ref().is_some_and(|t| t.playing) {
             0.05

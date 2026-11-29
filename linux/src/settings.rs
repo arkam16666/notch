@@ -105,6 +105,7 @@ pub fn show(app: &gtk::Application) {
         ("ตัวจับเวลา", "tab_timer"),
         ("คลิปบอร์ด", "tab_clipboard"),
         ("ควบคุม", "tab_controls"),
+        ("ที่เก็บข้อมูล", "tab_drives"),
     ]
     .iter()
     .enumerate()
@@ -132,6 +133,7 @@ pub fn show(app: &gtk::Application) {
     check(&inner, "ตอนเสียบสายชาร์จ", "banner_charging");
     check(&inner, "แบตเหลือน้อย (20% และ 10%)", "banner_low_battery");
     check(&inner, "ปรับเสียง / ความสว่าง", "banner_levels");
+    check(&inner, "เสียบ / ถอด USB (บอกว่าเป็นแฟลชไดรฟ์, มือถือ, คีย์บอร์ด …)", "banner_usb");
     check(&inner, "แบตเตอรี่มุมขวาบนตอนขยาย", "battery");
 
     let (l, f, inner) = section("หน้าตา");

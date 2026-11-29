@@ -127,11 +127,12 @@ pub fn mbps(bits: f64) -> String {
     }
 }
 
-/// Full test with macOS's `networkQuality` (Apple's servers, ~15 s).
+/// Full test with macOS's `networkQuality` (Apple's servers, ~20 s).
 /// Blocks; run it on a thread.
 pub fn speed_test() -> Result<TestResult, String> {
     let out = std::process::Command::new("/usr/bin/networkQuality")
-        .args(["-c", "-M", "20"])
+        // -s: download, then upload (at the same time, each looks slower)
+        .args(["-s", "-c", "-M", "20"])
         .output()
         .map_err(|e| format!("เริ่มทดสอบไม่ได้: {e}"))?;
     parse(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {

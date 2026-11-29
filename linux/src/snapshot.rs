@@ -106,6 +106,25 @@ fn demo() -> Model {
     }
 }
 
+/// Made-up files for the storage page shots.
+fn demo_folder() -> std::path::PathBuf {
+    let root = std::env::temp_dir().join("notch-demo/USB");
+    for d in ["รูปทริปเชียงใหม่", "งานนำเสนอ", "เพลง"] {
+        let _ = std::fs::create_dir_all(root.join(d));
+    }
+    for (f, n) in [("รายงานประจำปี.pdf", 2_400_000usize), ("budget-2026.ods", 86_000), ("demo.mp4", 3_100_000), ("notes.txt", 1_200)] {
+        let _ = std::fs::write(root.join(f), vec![0u8; n]);
+    }
+    root
+}
+
+fn demo_drives() -> Vec<crate::drives::Volume> {
+    vec![
+        crate::drives::Volume { name: "ไดรฟ์ระบบ".into(), path: "/".into(), device: "/dev/nvme0n1p2".into(), total: 511_000_000_000, free: 287_400_000_000, ejectable: false },
+        crate::drives::Volume { name: "USB".into(), path: demo_folder(), device: "/dev/sdb1".into(), total: 61_530_000_000, free: 48_920_000_000, ejectable: true },
+    ]
+}
+
 pub fn render(dir: &str) {
     std::fs::create_dir_all(dir).unwrap();
     let shots: Vec<(&str, Box<dyn Fn(&mut Model)>)> = vec![
@@ -162,6 +181,50 @@ pub fn render(dir: &str) {
         })),
         ("volume", Box::new(|m| m.banner = Some((Banner::Volume(0.62, false, -1), Instant::now())))),
         ("charging", Box::new(|m| m.banner = Some((Banner::Charging(86), Instant::now())))),
+        ("usb", Box::new(|m| {
+            let i = crate::usb::Info { kind: crate::usb_kind::Kind::FlashDrive, name: "Ultra Fit".into(), detail: "SanDisk · 61.53 GB".into() };
+            m.usb_w = draw::usb_width(&i, true);
+            m.usb_info = Some(i);
+            m.banner = Some((Banner::Usb(true), Instant::now() - Duration::from_millis(1500)));
+        })),
+        ("usb-glide", Box::new(|m| {
+            let i = crate::usb::Info { kind: crate::usb_kind::Kind::FlashDrive, name: "Ultra Fit".into(), detail: "SanDisk · 61.53 GB".into() };
+            m.usb_w = draw::usb_width(&i, true);
+            m.usb_info = Some(i);
+            m.banner = Some((Banner::Usb(true), Instant::now() - Duration::from_millis(550)));
+        })),
+        ("usb-out", Box::new(|m| {
+            let i = crate::usb::Info { kind: crate::usb_kind::Kind::FlashDrive, name: "DataTraveler 3.0".into(), detail: "Kingston · 61.53 GB".into() };
+            m.usb_w = draw::usb_width(&i, false);
+            m.usb_info = Some(i);
+            m.banner = Some((Banner::Usb(false), Instant::now() - Duration::from_millis(1500)));
+        })),
+        ("usb-keyboard", Box::new(|m| {
+            let i = crate::usb::Info { kind: crate::usb_kind::Kind::Keyboard, name: "MX Keys".into(), detail: "Logitech".into() };
+            m.usb_w = draw::usb_width(&i, true);
+            m.usb_info = Some(i);
+            m.banner = Some((Banner::Usb(true), Instant::now() - Duration::from_millis(1500)));
+        })),
+        ("controls-speed", Box::new(|m| {
+            m.expanded = true;
+            m.page = Page::Controls;
+            m.net = (2_430_000.0, 182_000.0);
+            m.speed = Some(Ok(crate::netspeed::TestResult { down: 312_400_000.0, up: 45_200_000.0, ping: Some(18.0) }));
+        })),
+        ("drives", Box::new(|m| {
+            m.expanded = true;
+            m.page = Page::Drives;
+            m.drives = demo_drives();
+            m.hover_hit = Some(crate::model::Hit::Vol(1));
+        })),
+        ("drives-browse", Box::new(|m| {
+            m.expanded = true;
+            m.page = Page::Drives;
+            m.drives = demo_drives();
+            let root = demo_folder();
+            m.browse = Some(crate::model::Browse { root: root.clone(), root_name: "USB".into(), path: root.clone(), entries: crate::drives::list(&root) });
+            m.hover_hit = Some(crate::model::Hit::File(1));
+        })),
     ];
     for (name, setup) in shots {
         let mut m = demo();

@@ -20,6 +20,7 @@ zbus = "5"
 x11rb = { version = "0.14", features = ["allow-unsafe-code", "shape"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+libc = "0.2"
 
 [profile.release]
 lto = true

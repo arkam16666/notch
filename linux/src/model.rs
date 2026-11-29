@@ -18,9 +18,19 @@ pub enum Page {
     Timer,
     Clipboard,
     Controls,
+    Drives,
 }
 
-pub const PAGES: [Page; 5] = [Page::Music, Page::Claude, Page::Timer, Page::Clipboard, Page::Controls];
+pub const PAGES: [Page; 6] = [Page::Music, Page::Claude, Page::Timer, Page::Clipboard, Page::Controls, Page::Drives];
+
+/// What the storage page is browsing.
+#[derive(Clone)]
+pub struct Browse {
+    pub root: std::path::PathBuf,
+    pub root_name: String,
+    pub path: std::path::PathBuf,
+    pub entries: Result<Vec<crate::drives::Entry>, String>,
+}
 
 /// In-island list opened from the controls page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +48,13 @@ pub enum Banner {
     LowBattery(u8),
     /// countdown finished (minutes)
     TimerDone(u32),
+    /// USB device plugged in (true) / pulled out — details in `Model::usb_info`
+    Usb(bool),
 }
+
+/// USB banner timing: glide out slowly, then fold away slowly.
+pub const USB_IN: f64 = 0.9;
+pub const USB_OUT: f64 = 0.65;
 
 impl Banner {
     pub fn secs(self) -> f64 {
@@ -47,6 +63,7 @@ impl Banner {
             Banner::Charging(_) => 3.2,
             Banner::LowBattery(_) => 4.0,
             Banner::TimerDone(_) => 6.0,
+            Banner::Usb(_) => 4.5,
         }
     }
     pub fn is_level(self) -> bool {
@@ -113,6 +130,14 @@ pub enum Hit {
     OutBtn,
     OutRow(usize),
     OutBack,
+    // storage page
+    Vol(usize),
+    Eject(usize),
+    File(usize),
+    BrowseBack,
+    OpenFolder,
+    // controls page: run a speed test
+    SpeedTest,
 }
 
 pub struct Art {
@@ -166,6 +191,20 @@ pub struct Model {
     /// slider being dragged (so polling doesn't fight the finger)
     pub dragging: Option<Hit>,
 
+    /// the device the current USB banner is about, and the banner's width
+    pub usb_info: Option<crate::usb::Info>,
+    pub usb_w: f64,
+    /// internet traffic right now (bytes/s down, up)
+    pub net: (f64, f64),
+    pub speed: Option<Result<crate::netspeed::TestResult, String>>,
+    /// a speed test is running since…
+    pub speed_since: Option<Instant>,
+    pub drives: Vec<crate::drives::Volume>,
+    pub browse: Option<Browse>,
+    pub drive_scroll: f64,
+    pub drive_msg: Option<(String, Instant)>,
+    pub ejecting: Option<std::path::PathBuf>,
+
     /// the screen-edge glow window exists (Wayland layer-shell only)
     pub edge_window: bool,
     /// settings (shared with the macOS app's config.json)
@@ -209,6 +248,16 @@ impl Default for Model {
             sinks: vec![],
             out_open: false,
             dragging: None,
+            usb_info: None,
+            usb_w: 420.0,
+            net: (0.0, 0.0),
+            speed: None,
+            speed_since: None,
+            drives: vec![],
+            browse: None,
+            drive_scroll: 0.0,
+            drive_msg: None,
+            ejecting: None,
             edge_window: false,
             cfg: crate::config::Config::default(),
             started: now,
@@ -250,6 +299,7 @@ impl Model {
                 Page::Timer => c.tab_timer,
                 Page::Clipboard => c.tab_clipboard,
                 Page::Controls => c.tab_controls,
+                Page::Drives => c.tab_drives,
             })
             .collect();
         if v.is_empty() { vec![Page::Music] } else { v }

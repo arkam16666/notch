@@ -9,7 +9,8 @@ use std::f64::consts::PI;
 use gtk::cairo::{self, Context, Filter, LinearGradient, SurfacePattern};
 use gtk::pango::{self, EllipsizeMode, FontDescription};
 
-use crate::model::{Banner, Detail, Hit, Model, Page, TIMER_PRESETS};
+use crate::model::{Banner, Detail, Hit, Model, Page, TIMER_PRESETS, USB_IN, USB_OUT};
+use crate::usb_kind::Kind;
 use crate::status::Activity;
 
 pub const WIN_W: f64 = 720.0;
@@ -31,7 +32,8 @@ fn body_h(m: &Model) -> f64 {
     match m.page {
         Page::Music if m.out_open => 156f64.max(52.0 + m.sinks.len().min(6) as f64 * OUT_ROW),
         Page::Controls if m.detail.is_some() => 250.0,
-        Page::Controls => 146.0,
+        Page::Controls => CONTROLS_H,
+        Page::Drives => DRIVES_H,
         Page::Music => 156.0,
         Page::Claude => 150.0,
         Page::Timer => 140.0,
@@ -39,13 +41,59 @@ fn body_h(m: &Model) -> f64 {
     }
 }
 
+const CONTROLS_H: f64 = 186.0;
+const DRIVES_H: f64 = 250.0;
+const VOL_ROW: f64 = 50.0;
+const FILE_ROW: f64 = 30.0;
+
+/// Smooth start and end (for the slow USB glide).
+fn smooth(t: f64) -> f64 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// 0 → 1 as the USB banner glides out, back to 0 as it folds away.
+fn usb_open(at: std::time::Instant, plugged: bool) -> f64 {
+    let age = at.elapsed().as_secs_f64();
+    smooth(age / USB_IN).min(smooth((Banner::Usb(plugged).secs() - age) / USB_OUT))
+}
+
+fn usb_label(i: &crate::usb::Info, plugged: bool) -> String {
+    if plugged { i.kind.label().to_string() } else { format!("ถอด{}แล้ว", i.kind.label()) }
+}
+
+/// Width of a line of text (pango, without a drawing context).
+fn text_w(s: &str, size: f64, bold: bool) -> f64 {
+    use pango::prelude::FontMapExt;
+    let ctx = pangocairo::FontMap::default().create_context();
+    let layout = pango::Layout::new(&ctx);
+    let mut fd = FontDescription::from_string("Sans");
+    fd.set_absolute_size(size * pango::SCALE as f64);
+    fd.set_weight(if bold { pango::Weight::Bold } else { pango::Weight::Medium });
+    layout.set_font_description(Some(&fd));
+    layout.set_text(s);
+    layout.pixel_size().0 as f64
+}
+
+/// Collapsed width of the USB banner: as wide as its text needs.
+pub fn usb_width(i: &crate::usb::Info, plugged: bool) -> f64 {
+    let left = 48.0 + text_w(&usb_label(i, plugged), 13.0, true) + 12.0;
+    let right = 28.0 + text_w(&i.name, 12.0, true).max(text_w(&i.detail, 10.5, false));
+    (200.0 + 2.0 * left.max(right)).clamp(340.0, 600.0).ceil()
+}
+
 /// Island rectangle: (x, width, height, corner radius).
 pub fn island(m: &Model) -> (f64, f64, f64, f64) {
     let e = ease_out(m.t);
-    let (cw, ch) = match m.banner_live() {
+    let base = if m.wings() { (380.0, 34.0) } else { (200.0, 30.0) };
+    let live = m.banner.filter(|(b, at)| at.elapsed().as_secs_f64() < b.secs());
+    let (cw, ch) = match live {
+        Some((Banner::Usb(p), at)) if m.t < 0.01 => {
+            let k = usb_open(at, p);
+            (base.0 + (m.usb_w - base.0) * k, base.1 + (34.0 - base.1) * k)
+        }
         Some(_) if m.t < 0.01 => (440.0, 34.0),
-        _ if m.wings() => (380.0, 34.0),
-        _ => (200.0, 30.0),
+        _ => base,
     };
     let grow = if m.cfg.hover_bounce { ease_out(m.hover_t) * (1.0 - e) } else { 0.0 };
     let (cw, ch) = (cw + 22.0 * grow, ch + 3.0 * grow);
@@ -458,6 +506,7 @@ pub fn hit(m: &Model, px: f64, py: f64) -> Option<Hit> {
             }
         }
         Page::Controls => return Some(controls_hit(m, ix, iw, px, py)),
+        Page::Drives => return Some(drives_hit(m, ix, iw, px, py)),
         Page::Clipboard => {
             if !m.clip.is_empty() && inside(clear_rect(ix, iw), px, py) {
                 return Some(Hit::ClipClear);
@@ -515,6 +564,7 @@ pub fn draw(cr: &Context, m: &Model) {
             Page::Timer => draw_timer(cr, m, ix, iw, ea),
             Page::Clipboard => draw_clipboard(cr, m, ix, iw, ea),
             Page::Controls => draw_controls(cr, m, ix, iw, ea),
+            Page::Drives => draw_drives(cr, m, ix, iw, ea),
         }
     }
     // glow border on the open island
@@ -716,7 +766,10 @@ fn draw_wings(cr: &Context, m: &Model, ix: f64, iw: f64, ih: f64, a: f64, now: f
     }
 }
 
-fn draw_banner(cr: &Context, _m: &Model, b: Banner, ix: f64, iw: f64, ih: f64, a: f64) {
+fn draw_banner(cr: &Context, m: &Model, b: Banner, ix: f64, iw: f64, ih: f64, a: f64) {
+    if let Banner::Usb(plugged) = b {
+        return draw_usb_banner(cr, m, plugged, ix, iw, ih, a);
+    }
     let cy = ih / 2.0;
     let (label, col): (String, (f64, f64, f64)) = match b {
         Banner::Volume(v, muted, d) => (
@@ -727,6 +780,7 @@ fn draw_banner(cr: &Context, _m: &Model, b: Banner, ix: f64, iw: f64, ih: f64, a
         Banner::Charging(_) => ("กำลังชาร์จ".into(), GREEN),
         Banner::LowBattery(_) => ("แบตเหลือน้อย".into(), RED),
         Banner::TimerDone(_) => ("หมดเวลา".into(), TIMER),
+        Banner::Usb(_) => return,
     };
     // icon
     rgba(cr, col, a);
@@ -736,6 +790,7 @@ fn draw_banner(cr: &Context, _m: &Model, b: Banner, ix: f64, iw: f64, ih: f64, a
         Banner::Charging(_) => bolt_icon(cr, ix + 23.0, cy, 18.0),
         Banner::LowBattery(_) => text(cr, "!", ix + 12.0, cy - 10.0, 22.0, 16.0, true, Align::Center),
         Banner::TimerDone(_) => clock_icon(cr, ix + 23.0, cy, 17.0),
+        Banner::Usb(_) => {}
     }
     white(cr, a);
     text(cr, &label, ix + 42.0, cy - 8.5, 160.0, 13.0, true, Align::Left);
@@ -768,6 +823,45 @@ fn draw_banner(cr: &Context, _m: &Model, b: Banner, ix: f64, iw: f64, ih: f64, a
             rgba(cr, TIMER, a);
             text(cr, &format!("{min} นาที"), right - 120.0, cy - 8.5, 120.0, 13.0, true, Align::Right);
         }
+        Banner::Usb(_) => {}
+    }
+}
+
+/// "💾 แฟลชไดรฟ์ ……… Ultra Fit / SanDisk · 63.86 GB": fades in once the
+/// island has glided out, each half drifting out from the middle.
+fn draw_usb_banner(cr: &Context, m: &Model, plugged: bool, ix: f64, iw: f64, ih: f64, a: f64) {
+    let Some(info) = &m.usb_info else { return };
+    let Some((_, at)) = m.banner else { return };
+    let age = at.elapsed().as_secs_f64();
+    let left = Banner::Usb(plugged).secs() - age;
+    let a = a * ((age - 0.4) / 0.6).clamp(0.0, 1.0) * ((left - 0.05) / 0.5).clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let cy = ih / 2.0;
+    let d = (1.0 - a).powi(2) * 14.0;
+    // lay out for the final width (the island may still be gliding out)
+    let (ix, iw) = (ix + (iw - m.usb_w) / 2.0, m.usb_w);
+    let side = (iw - 200.0) / 2.0;
+    if plugged {
+        rgba(cr, (0.45, 0.72, 1.0), a);
+    } else {
+        white(cr, 0.55 * a);
+    }
+    kind_icon(cr, info.kind, ix + 24.0 + d, cy, 17.0);
+    white(cr, if plugged { a } else { 0.75 * a });
+    text(cr, &usb_label(info, plugged), ix + 44.0 + d, cy - 8.5, side - 50.0, 13.0, true, Align::Left);
+    let name = if info.name.is_empty() { info.kind.label().to_string() } else { info.name.clone() };
+    let (x, w) = (ix + iw - side + 8.0 - d, side - 22.0);
+    if info.detail.is_empty() {
+        white(cr, 0.9 * a);
+        text(cr, &name, x, cy - 8.0, w, 12.5, true, Align::Right);
+    } else {
+        white(cr, 0.92 * a);
+        text(cr, &name, x, cy - 15.0, w, 12.0, true, Align::Right);
+        // details come in a beat later
+        white(cr, 0.55 * a * ((a - 0.35) / 0.65).clamp(0.0, 1.0));
+        text(cr, &info.detail, x, cy + 0.5, w, 10.5, false, Align::Right);
     }
 }
 
@@ -793,6 +887,7 @@ fn draw_header(cr: &Context, m: &Model, ix: f64, iw: f64, a: f64, now: f64) {
             Page::Timer => clock_icon(cr, cx, cy, 14.0),
             Page::Clipboard => copy_icon(cr, cx, cy, 14.0),
             Page::Controls => switch_icon(cr, cx, cy, 14.0),
+            Page::Drives => drive_icon(cr, cx, cy, 15.0),
         }
     }
     if let Some((pct, charging)) = m.battery.filter(|_| m.cfg.battery) {
@@ -1198,6 +1293,120 @@ fn speaker_out_icon(cr: &Context, cx: f64, cy: f64, s: f64) {
     speaker_glyph(cr, cx - s * 0.45, cy, s * 0.8, 2, false);
 }
 
+/// A disk: rounded slab with a status light.
+fn drive_icon(cr: &Context, cx: f64, cy: f64, s: f64) {
+    cr.set_line_width(s * 0.1);
+    round_rect(cr, cx - s * 0.45, cy - s * 0.22, s * 0.9, s * 0.44, s * 0.12);
+    let _ = cr.stroke();
+    circle(cr, cx + s * 0.26, cy, s * 0.07);
+    cr.rectangle(cx - s * 0.3, cy - s * 0.03, s * 0.3, s * 0.06);
+    let _ = cr.fill();
+}
+
+fn phone_icon(cr: &Context, cx: f64, cy: f64, s: f64) {
+    cr.set_line_width(s * 0.1);
+    round_rect(cr, cx - s * 0.26, cy - s * 0.45, s * 0.52, s * 0.9, s * 0.12);
+    let _ = cr.stroke();
+    cr.rectangle(cx - s * 0.08, cy + s * 0.3, s * 0.16, s * 0.05);
+    let _ = cr.fill();
+}
+
+fn keyboard_icon(cr: &Context, cx: f64, cy: f64, s: f64) {
+    cr.set_line_width(s * 0.09);
+    round_rect(cr, cx - s * 0.5, cy - s * 0.3, s, s * 0.6, s * 0.1);
+    let _ = cr.stroke();
+    for row in 0..2 {
+        for col in 0..5 {
+            cr.rectangle(cx - s * 0.36 + col as f64 * s * 0.17, cy - s * 0.16 + row as f64 * s * 0.15, s * 0.08, s * 0.08);
+        }
+    }
+    cr.rectangle(cx - s * 0.22, cy + s * 0.14, s * 0.44, s * 0.06);
+    let _ = cr.fill();
+}
+
+fn mouse_icon(cr: &Context, cx: f64, cy: f64, s: f64) {
+    cr.set_line_width(s * 0.1);
+    round_rect(cr, cx - s * 0.27, cy - s * 0.42, s * 0.54, s * 0.84, s * 0.27);
+    cr.move_to(cx, cy - s * 0.42);
+    cr.line_to(cx, cy - s * 0.12);
+    let _ = cr.stroke();
+}
+
+fn camera_icon(cr: &Context, cx: f64, cy: f64, s: f64) {
+    cr.set_line_width(s * 0.1);
+    round_rect(cr, cx - s * 0.45, cy - s * 0.25, s * 0.9, s * 0.6, s * 0.1);
+    cr.new_sub_path();
+    cr.arc(cx, cy + s * 0.05, s * 0.17, 0.0, 2.0 * PI);
+    let _ = cr.stroke();
+    cr.rectangle(cx - s * 0.15, cy - s * 0.37, s * 0.3, s * 0.12);
+    let _ = cr.fill();
+}
+
+/// Generic USB plug.
+fn plug_icon(cr: &Context, cx: f64, cy: f64, s: f64) {
+    fill_round(cr, cx - s * 0.22, cy - s * 0.12, s * 0.44, s * 0.36, s * 0.06);
+    cr.rectangle(cx - s * 0.14, cy - s * 0.4, s * 0.08, s * 0.28);
+    cr.rectangle(cx + s * 0.06, cy - s * 0.4, s * 0.08, s * 0.28);
+    cr.rectangle(cx - s * 0.04, cy + s * 0.24, s * 0.08, s * 0.24);
+    let _ = cr.fill();
+}
+
+fn kind_icon(cr: &Context, k: Kind, cx: f64, cy: f64, s: f64) {
+    match k {
+        Kind::FlashDrive | Kind::ExternalDrive | Kind::CardReader => drive_icon(cr, cx, cy, s),
+        Kind::Phone => phone_icon(cr, cx, cy, s),
+        Kind::Keyboard => keyboard_icon(cr, cx, cy, s),
+        Kind::Mouse => mouse_icon(cr, cx, cy, s),
+        Kind::Audio => headphones_icon(cr, cx, cy, s),
+        Kind::Camera | Kind::Webcam => camera_icon(cr, cx, cy, s),
+        Kind::Wireless => bt_icon(cr, cx, cy, s),
+        _ => plug_icon(cr, cx, cy, s),
+    }
+}
+
+fn folder_icon(cr: &Context, cx: f64, cy: f64, s: f64) {
+    fill_round(cr, cx - s * 0.48, cy - s * 0.36, s * 0.42, s * 0.2, s * 0.06);
+    fill_round(cr, cx - s * 0.48, cy - s * 0.26, s * 0.96, s * 0.64, s * 0.08);
+}
+
+fn file_icon(cr: &Context, cx: f64, cy: f64, s: f64) {
+    cr.set_line_width(s * 0.08);
+    cr.set_line_join(cairo::LineJoin::Round);
+    let (l, r, t, b, f) = (cx - s * 0.32, cx + s * 0.32, cy - s * 0.44, cy + s * 0.44, s * 0.2);
+    cr.move_to(l, t);
+    cr.line_to(r - f, t);
+    cr.line_to(r, t + f);
+    cr.line_to(r, b);
+    cr.line_to(l, b);
+    cr.close_path();
+    cr.move_to(r - f, t);
+    cr.line_to(r - f, t + f);
+    cr.line_to(r, t + f);
+    let _ = cr.stroke();
+}
+
+fn eject_icon(cr: &Context, cx: f64, cy: f64, s: f64) {
+    cr.move_to(cx, cy - s * 0.42);
+    cr.line_to(cx + s * 0.42, cy + s * 0.08);
+    cr.line_to(cx - s * 0.42, cy + s * 0.08);
+    cr.close_path();
+    cr.rectangle(cx - s * 0.42, cy + s * 0.22, s * 0.84, s * 0.14);
+    let _ = cr.fill();
+}
+
+fn arrow(cr: &Context, cx: f64, cy: f64, s: f64, up: bool) {
+    let d = if up { -1.0 } else { 1.0 };
+    cr.set_line_width(s * 0.16);
+    cr.set_line_cap(cairo::LineCap::Round);
+    cr.set_line_join(cairo::LineJoin::Round);
+    cr.move_to(cx, cy - d * s * 0.42);
+    cr.line_to(cx, cy + d * s * 0.42);
+    cr.move_to(cx - s * 0.3, cy + d * s * 0.12);
+    cr.line_to(cx, cy + d * s * 0.42);
+    cr.line_to(cx + s * 0.3, cy + d * s * 0.12);
+    let _ = cr.stroke();
+}
+
 // ------------------------------------------------------------ controls
 
 pub const OUT_ROW: f64 = 34.0;
@@ -1272,6 +1481,9 @@ fn controls_hit(m: &Model, ix: f64, iw: f64, px: f64, py: f64) -> Hit {
             return if d == Detail::Wifi { Hit::NetRow(i) } else { Hit::BtRow(i) };
         }
         return Hit::Island;
+    }
+    if inside(speed_btn(ix, iw), px, py) {
+        return Hit::SpeedTest;
     }
     let t = tiles(ix, iw);
     for (i, (x, y, w, h)) in t.iter().enumerate() {
@@ -1390,6 +1602,288 @@ fn draw_controls(cr: &Context, m: &Model, ix: f64, iw: f64, a: f64) {
             mono(cr, "—", ix + iw - PAD - 44.0, ty - 8.0, 44.0, 11.5, false, Align::Right);
         }
     }
+    draw_speed_row(cr, m, ix, iw, a);
+}
+
+fn speed_row(ix: f64, iw: f64) -> (f64, f64, f64, f64) {
+    (ix + PAD - 6.0, HEADER + 146.0, iw - 2.0 * PAD + 12.0, 32.0)
+}
+
+fn speed_btn(ix: f64, iw: f64) -> (f64, f64, f64, f64) {
+    let (x, y, w, _) = speed_row(ix, iw);
+    (x + w - 128.0, y + 4.0, 122.0, 24.0)
+}
+
+/// "กำลังใช้ ↓ 19.4 Mbps ↑ 1.5 Mbps   เร็วสุด ↓ 312 ↑ 45.2   [ทดสอบความเร็ว]"
+fn draw_speed_row(cr: &Context, m: &Model, ix: f64, iw: f64, a: f64) {
+    let (rx, ry, rw, rh) = speed_row(ix, iw);
+    white(cr, 0.06 * a);
+    fill_round(cr, rx, ry, rw, rh, 10.0);
+    let cy = ry + rh / 2.0;
+    let ty = cy - 8.0;
+    let green = (0.35, 0.85, 0.5);
+    let blue = (0.5, 0.72, 1.0);
+    white(cr, 0.45 * a);
+    text(cr, "กำลังใช้", rx + 10.0, ty + 1.0, 50.0, 10.5, true, Align::Left);
+    let mut x = rx + 62.0;
+    for (up, v, col) in [(false, m.net.0, green), (true, m.net.1, blue)] {
+        rgba(cr, col, a);
+        arrow(cr, x + 5.0, cy, 11.0, up);
+        white(cr, 0.9 * a);
+        mono(cr, &crate::netspeed::rate(v), x + 14.0, ty, 82.0, 12.0, true, Align::Left);
+        x += 94.0;
+    }
+    // test button
+    let (bx, by, bw, bh) = speed_btn(ix, iw);
+    let running = m.speed_since.map(|t| t.elapsed().as_secs());
+    if running.is_some() {
+        white(cr, 0.08 * a);
+    } else {
+        rgba(cr, BLUE, a);
+    }
+    fill_round(cr, bx, by, bw, bh, bh / 2.0);
+    let label = match running {
+        Some(s) => format!("กำลังวัด… {s} วิ"),
+        None if m.speed.is_some() => "วัดอีกครั้ง".into(),
+        None => "ทดสอบความเร็ว".into(),
+    };
+    white(cr, if running.is_some() { 0.6 } else { 1.0 } * a);
+    text(cr, &label, bx, by + 4.5, bw, 11.5, true, Align::Center);
+    // last result, right-aligned against the button
+    let room = bx - 12.0 - (x + 50.0);
+    match &m.speed {
+        Some(Ok(r)) => {
+            let mut parts: Vec<(bool, String, (f64, f64, f64))> = vec![
+                (true, crate::netspeed::mbps(r.down), green),
+                (true, crate::netspeed::mbps(r.up), blue),
+            ];
+            if let Some(p) = r.ping {
+                parts.push((false, format!("ping {p:.0} ms"), (0.75, 0.75, 0.75)));
+            }
+            let width = |p: &[(bool, String, (f64, f64, f64))]| {
+                p.iter().map(|(arrowed, t, _)| text_w(t, 12.0, true) + if *arrowed { 14.0 } else { 0.0 }).sum::<f64>() + 12.0 * (p.len() as f64 - 1.0)
+            };
+            while parts.len() > 2 && width(&parts) > room {
+                parts.pop();
+            }
+            if width(&parts) > room {
+                return;
+            }
+            let mut px = bx - 12.0 - width(&parts);
+            white(cr, 0.45 * a);
+            text(cr, "เร็วสุด", px - 46.0, ty + 1.0, 42.0, 10.5, true, Align::Left);
+            for (i, (arrowed, t, col)) in parts.iter().enumerate() {
+                rgba(cr, *col, a);
+                if *arrowed {
+                    arrow(cr, px + 5.0, cy, 11.0, i == 1);
+                    px += 14.0;
+                }
+                let tw = text_w(t, 12.0, true);
+                mono(cr, t, px, ty, tw + 4.0, 12.0, true, Align::Left);
+                px += tw + 12.0;
+            }
+        }
+        Some(Err(e)) => {
+            rgba(cr, RED, a);
+            text(cr, e, x + 8.0, ty + 1.0, (bx - 10.0 - x - 8.0).max(10.0), 11.0, true, Align::Right);
+        }
+        None => {}
+    }
+}
+
+// ------------------------------------------------------------ storage
+
+fn drives_area(m: &Model) -> (f64, f64) {
+    // (top, bottom) of the scrolling list
+    if m.browse.is_some() { (HEADER + 41.0, HEADER + DRIVES_H - 6.0) } else { (HEADER + 30.0, HEADER + DRIVES_H - 6.0) }
+}
+
+fn vol_row(ix: f64, iw: f64, i: usize, scroll: f64) -> (f64, f64, f64, f64) {
+    (ix + PAD - 6.0, HEADER + 34.0 + i as f64 * VOL_ROW - scroll, iw - 2.0 * PAD + 12.0, VOL_ROW - 4.0)
+}
+
+fn eject_rect((x, y, w, h): (f64, f64, f64, f64)) -> (f64, f64, f64, f64) {
+    (x + w - 36.0, y + (h - 28.0) / 2.0, 28.0, 28.0)
+}
+
+fn file_row(ix: f64, iw: f64, i: usize, scroll: f64) -> (f64, f64, f64, f64) {
+    (ix + PAD - 6.0, HEADER + 44.0 + i as f64 * FILE_ROW - scroll, iw - 2.0 * PAD + 12.0, FILE_ROW - 2.0)
+}
+
+fn browse_back(ix: f64) -> (f64, f64, f64, f64) {
+    (ix + PAD - 10.0, HEADER + 5.0, 30.0, 30.0)
+}
+
+fn open_folder_btn(ix: f64, iw: f64) -> (f64, f64, f64, f64) {
+    (ix + iw - PAD - 150.0, HEADER + 8.0, 150.0, 24.0)
+}
+
+/// Biggest scroll offset for the current list.
+pub fn drives_max_scroll(m: &Model) -> f64 {
+    let (top, bottom) = drives_area(m);
+    let (n, row) = match &m.browse {
+        Some(b) => (b.entries.as_ref().map(|e| e.len()).unwrap_or(0), FILE_ROW),
+        None => (m.drives.len(), VOL_ROW),
+    };
+    (n as f64 * row + 8.0 - (bottom - top)).max(0.0)
+}
+
+fn drives_hit(m: &Model, ix: f64, iw: f64, px: f64, py: f64) -> Hit {
+    let (top, bottom) = drives_area(m);
+    match &m.browse {
+        Some(b) => {
+            if inside(browse_back(ix), px, py) {
+                return Hit::BrowseBack;
+            }
+            if inside(open_folder_btn(ix, iw), px, py) {
+                return Hit::OpenFolder;
+            }
+            if py < top || py > bottom {
+                return Hit::Island;
+            }
+            let n = b.entries.as_ref().map(|e| e.len()).unwrap_or(0);
+            (0..n).find(|i| inside(file_row(ix, iw, *i, m.drive_scroll), px, py)).map(Hit::File).unwrap_or(Hit::Island)
+        }
+        None => {
+            if py < top || py > bottom {
+                return Hit::Island;
+            }
+            for i in 0..m.drives.len() {
+                let r = vol_row(ix, iw, i, m.drive_scroll);
+                if inside(r, px, py) {
+                    return if m.drives[i].ejectable && inside(eject_rect(r), px, py) { Hit::Eject(i) } else { Hit::Vol(i) };
+                }
+            }
+            Hit::Island
+        }
+    }
+}
+
+fn draw_drives(cr: &Context, m: &Model, ix: f64, iw: f64, a: f64) {
+    let (top, bottom) = drives_area(m);
+    let blue = (0.42, 0.68, 1.0);
+    let Some(b) = &m.browse else {
+        // ---- volume list ----
+        white(cr, 0.5 * a);
+        text(cr, "ที่เก็บข้อมูล", ix + PAD, HEADER + 8.0, 200.0, 12.0, true, Align::Left);
+        if let Some((msg, at)) = &m.drive_msg {
+            if at.elapsed().as_secs_f64() < 4.0 {
+                rgba(cr, GREEN, a);
+                text(cr, msg, ix + PAD + 120.0, HEADER + 8.0, iw - 2.0 * PAD - 120.0, 11.5, true, Align::Right);
+            }
+        }
+        if m.drives.is_empty() {
+            white(cr, 0.45 * a);
+            text(cr, "ไม่พบไดรฟ์", ix, HEADER + 100.0, iw, 13.0, false, Align::Center);
+            return;
+        }
+        let _ = cr.save();
+        cr.rectangle(ix, top, iw, bottom - top);
+        cr.clip();
+        for (i, v) in m.drives.iter().enumerate() {
+            let r @ (x, y, w, h) = vol_row(ix, iw, i, m.drive_scroll);
+            if y > bottom || y + h < top {
+                continue;
+            }
+            let hovered = matches!(m.hover_hit, Some(Hit::Vol(j) | Hit::Eject(j)) if j == i);
+            if hovered {
+                white(cr, 0.07 * a);
+                fill_round(cr, x, y, w, h, 10.0);
+            }
+            if v.ejectable {
+                rgba(cr, blue, a);
+            } else {
+                white(cr, 0.75 * a);
+            }
+            drive_icon(cr, x + 24.0, y + h / 2.0, 26.0);
+            let tx = x + 50.0;
+            let tw = w - 50.0 - if v.ejectable { 46.0 } else { 12.0 };
+            white(cr, a);
+            text(cr, &v.name, tx, y + 4.0, tw * 0.55, 13.0, true, Align::Left);
+            let busy = m.ejecting.as_ref() == Some(&v.path);
+            let info = if busy {
+                "กำลังนำออก…".to_string()
+            } else {
+                format!("เหลือ {} จาก {}", crate::drives::size(v.free), crate::drives::size(v.total))
+            };
+            white(cr, 0.55 * a);
+            text(cr, &info, tx + tw * 0.35, y + 5.5, tw * 0.65, 11.0, false, Align::Right);
+            let used = 1.0 - v.free as f64 / v.total.max(1) as f64;
+            let free = 1.0 - used;
+            let col = if free < 0.1 { RED } else if free < 0.2 { TIMER } else { blue };
+            white(cr, 0.14 * a);
+            fill_round(cr, tx, y + 28.0, tw, 6.0, 3.0);
+            rgba(cr, col, a);
+            fill_round(cr, tx, y + 28.0, (tw * used).max(6.0), 6.0, 3.0);
+            if v.ejectable {
+                let (ex, ey, ew, eh) = eject_rect(r);
+                white(cr, if m.hover_hit == Some(Hit::Eject(i)) { 0.16 } else { 0.09 } * a);
+                circle(cr, ex + ew / 2.0, ey + eh / 2.0, 13.0);
+                white(cr, if busy { 0.35 } else { 0.9 } * a);
+                eject_icon(cr, ex + ew / 2.0, ey + eh / 2.0, 12.0);
+            }
+        }
+        let _ = cr.restore();
+        return;
+    };
+    // ---- file browser ----
+    let (bx, by, bw, bh) = browse_back(ix);
+    white(cr, 0.8 * a);
+    chevron(cr, bx + bw / 2.0, by + bh / 2.0, 14.0, true);
+    let title = if b.path == b.root { b.root_name.clone() } else { b.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default() };
+    let (fx, fy, fw, fh) = open_folder_btn(ix, iw);
+    white(cr, a);
+    text(cr, &title, bx + bw + 4.0, HEADER + 10.0, fx - bx - bw - 16.0, 14.5, true, Align::Left);
+    white(cr, if m.hover_hit == Some(Hit::OpenFolder) { 0.16 } else { 0.1 } * a);
+    fill_round(cr, fx, fy, fw, fh, fh / 2.0);
+    white(cr, 0.85 * a);
+    text(cr, "เปิดในตัวจัดการไฟล์", fx, fy + 4.5, fw, 11.5, true, Align::Center);
+    white(cr, 0.08 * a);
+    cr.rectangle(ix + PAD - 6.0, HEADER + 39.0, iw - 2.0 * PAD + 12.0, 1.0);
+    let _ = cr.fill();
+    let entries = match &b.entries {
+        Ok(e) => e,
+        Err(msg) => {
+            white(cr, 0.5 * a);
+            text(cr, msg, ix, HEADER + 110.0, iw, 13.0, false, Align::Center);
+            return;
+        }
+    };
+    if entries.is_empty() {
+        white(cr, 0.45 * a);
+        text(cr, "โฟลเดอร์ว่าง", ix, HEADER + 110.0, iw, 13.0, false, Align::Center);
+        return;
+    }
+    let _ = cr.save();
+    cr.rectangle(ix, top, iw, bottom - top);
+    cr.clip();
+    for (i, e) in entries.iter().enumerate() {
+        let (x, y, w, h) = file_row(ix, iw, i, m.drive_scroll);
+        if y > bottom || y + h < top {
+            continue;
+        }
+        if m.hover_hit == Some(Hit::File(i)) {
+            white(cr, 0.07 * a);
+            fill_round(cr, x, y, w, h, 8.0);
+        }
+        if e.is_dir {
+            rgba(cr, (0.36, 0.66, 0.98), a);
+            folder_icon(cr, x + 18.0, y + h / 2.0, 18.0);
+        } else {
+            white(cr, 0.7 * a);
+            file_icon(cr, x + 18.0, y + h / 2.0, 18.0);
+        }
+        white(cr, 0.9 * a);
+        text(cr, &e.name, x + 36.0, y + 6.0, w - 36.0 - 110.0, 12.5, false, Align::Left);
+        if e.is_dir {
+            white(cr, 0.4 * a);
+            chevron(cr, x + w - 16.0, y + h / 2.0, 10.0, false);
+        } else {
+            white(cr, 0.45 * a);
+            text(cr, &crate::drives::size(e.size), x + w - 110.0, y + 7.0, 100.0, 11.0, false, Align::Right);
+        }
+    }
+    let _ = cr.restore();
 }
 
 fn draw_switch(cr: &Context, (x, y, w, h): (f64, f64, f64, f64), on: bool, a: f64) {

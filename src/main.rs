@@ -19,6 +19,7 @@ mod status;
 mod sysinfo;
 mod tap;
 mod usb;
+mod usb_kind;
 mod weather;
 
 use std::cell::RefCell;
@@ -361,7 +362,7 @@ impl Banner {
 }
 /// Each side of the USB banner: as wide as its text needs, within limits.
 const USB_WING: f64 = 120.0;
-const USB_WING_MAX: f64 = 150.0;
+const USB_WING_MAX: f64 = 180.0;
 
 /// SF Symbol sized for small buttons (11 pt).
 fn small_symbol(name: &str) -> Option<Retained<NSImage>> {
@@ -6210,7 +6211,7 @@ fn snapshot(mtm: MainThreadMarker, dir: &str) {
             }
             st.usb_info = match name {
                 "usb" | "usb-t1" | "usb-t2" => Some(usb::Info { kind: usb::Kind::FlashDrive, name: "Ultra Fit".into(), detail: "SanDisk · 61.53 GB".into() }),
-                "usb-out" => Some(usb::Info { kind: usb::Kind::Phone, name: "Pixel 9".into(), detail: "Google".into() }),
+                "usb-out" => Some(usb::Info { kind: usb::Kind::FlashDrive, name: "DataTraveler 3.0".into(), detail: "Kingston · 61.53 GB".into() }),
                 _ => None,
             };
             if let Some(info) = st.usb_info.clone() {
