@@ -2,7 +2,8 @@
 //! Claude Code's `/usage`.
 //!
 //! Reads Claude Code's own OAuth login — from the macOS Keychain ("Claude
-//! Code-credentials"; macOS asks the user the first time), or on Linux from
+//! Code-credentials", through Apple's `security` tool like Claude Code
+//! itself, so macOS doesn't keep asking for the password), or on Linux from
 //! ~/.claude/.credentials.json where Claude Code keeps it — and asks
 //! api.anthropic.com for the usage. The token is only ever sent to
 //! api.anthropic.com (via curl's stdin config, so it never shows up in the
@@ -61,8 +62,41 @@ mod keychain {
         unsafe { &*(p as *const AnyObject) }
     }
 
+    /// Read it the way Claude Code itself writes it: with Apple's
+    /// `/usr/bin/security` tool. Claude Code saves its login with that tool
+    /// and rewrites the item whenever it refreshes the login (every few
+    /// hours), which wipes any "Always Allow" given to Notch — so asking
+    /// directly made macOS ask for the password again and again. The
+    /// `security` tool is on the item's own allowed list, so no prompt.
+    /// The secret goes through a pipe only; it's never logged.
+    pub fn read_via_security_tool() -> Option<Vec<u8>> {
+        let out = std::process::Command::new("/usr/bin/security")
+            .args(["find-generic-password", "-s", "Claude Code-credentials", "-w"])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8(out.stdout).ok()?;
+        let text = text.trim_end_matches(['\n', '\r']);
+        if text.starts_with('{') {
+            return Some(text.as_bytes().to_vec());
+        }
+        // `-w` prints non-plain-text secrets as hex
+        let hex = text.as_bytes();
+        if hex.len() % 2 != 0 || !hex.iter().all(u8::is_ascii_hexdigit) {
+            return None;
+        }
+        let bytes: Vec<u8> = hex.chunks(2).filter_map(|c| u8::from_str_radix(std::str::from_utf8(c).ok()?, 16).ok()).collect();
+        bytes.first().is_some_and(|b| *b == b'{').then_some(bytes)
+    }
+
     /// Ok(json) / Err(OSStatus)
     pub fn read() -> Result<Vec<u8>, i32> {
+        if let Some(j) = read_via_security_tool() {
+            return Ok(j);
+        }
         unsafe {
             let keys: [&NSString; 4] = [
                 &*(kSecClass as *const NSString),
