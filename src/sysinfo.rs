@@ -1,9 +1,11 @@
-//! CPU load, memory used and CPU temperature for the expanded strip.
+//! CPU load, memory used, CPU temperature and system power for the expanded strip.
 //!
 //! - CPU / RAM: Mach host statistics (public, no process spawning).
 //! - Temperature: IOHID temperature sensors (private but long-standing;
 //!   what menu-bar monitors use on Apple Silicon). Die sensors are named
 //!   "PMU tdie…"; we report the hottest one.
+//! - Power: AppleSmartBattery IORegistry (`PowerTelemetryData.SystemLoad`,
+//!   falling back to `Voltage * |InstantAmperage|` while on battery).
 
 use std::ffi::{c_char, c_void, CString};
 use std::sync::mpsc::Sender;
@@ -22,6 +24,8 @@ pub struct Stats {
     pub mem_total: u64,
     /// °C
     pub temp: Option<f64>,
+    /// System power consumption, Watts
+    pub power_w: Option<f64>,
     /// internet traffic right now, bytes/s
     pub net_down: f64,
     pub net_up: f64,
@@ -126,11 +130,23 @@ unsafe extern "C" {
     fn IOHIDServiceClientCopyProperty(service: *const c_void, key: *const c_void) -> *const c_void;
     fn IOHIDServiceClientCopyEvent(service: *const c_void, kind: i64, options: i32, ts: i64) -> *const c_void;
     fn IOHIDEventGetFloatValue(event: *const c_void, field: i32) -> f64;
+    fn IOServiceMatching(name: *const c_char) -> *mut c_void;
+    fn IOServiceGetMatchingService(main_port: u32, matching: *mut c_void) -> u32;
+    fn IORegistryEntryCreateCFProperty(
+        entry: u32,
+        key: *const c_void,
+        allocator: *const c_void,
+        options: u32,
+    ) -> *const c_void;
+    fn IOObjectRelease(object: u32) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     fn CFRelease(cf: *const c_void);
+    fn CFGetTypeID(cf: *const c_void) -> usize;
+    fn CFDictionaryGetTypeID() -> usize;
+    fn CFNumberGetTypeID() -> usize;
 }
 
 const EVENT_TEMPERATURE: i64 = 15;
@@ -197,10 +213,105 @@ fn cpu_temp() -> Option<f64> {
     }
 }
 
+pub fn power_mw_to_w(mw: f64) -> Option<f64> {
+    let w = mw / 1000.0;
+    (0.01..500.0).contains(&w).then_some(w)
+}
+
+pub fn power_vi_to_w(voltage_mv: f64, amperage_ma: i64) -> Option<f64> {
+    if voltage_mv <= 0.0 || amperage_ma >= 0 {
+        return None;
+    }
+    let w = voltage_mv * (-amperage_ma as f64) / 1_000_000.0;
+    (0.01..500.0).contains(&w).then_some(w)
+}
+
+unsafe fn cf_number_f64(ptr: *const c_void) -> Option<f64> {
+    if ptr.is_null() || unsafe { CFGetTypeID(ptr) != CFNumberGetTypeID() } {
+        return None;
+    }
+    Some(unsafe { &*(ptr as *const NSNumber) }.doubleValue())
+}
+
+unsafe fn cf_number_i64(ptr: *const c_void) -> Option<i64> {
+    if ptr.is_null() || unsafe { CFGetTypeID(ptr) != CFNumberGetTypeID() } {
+        return None;
+    }
+    Some(unsafe { &*(ptr as *const NSNumber) }.longLongValue())
+}
+
+fn ioreg_prop(entry: u32, key: &str) -> *const c_void {
+    let k = NSString::from_str(key);
+    unsafe { IORegistryEntryCreateCFProperty(entry, Retained::as_ptr(&k).cast(), std::ptr::null(), 0) }
+}
+
+/// Whole-system power consumption in Watts from `AppleSmartBattery`.
+fn system_power_w() -> Option<f64> {
+    let name = CString::new("AppleSmartBattery").unwrap();
+    let svc = unsafe {
+        let m = IOServiceMatching(name.as_ptr());
+        if m.is_null() {
+            return None;
+        }
+        IOServiceGetMatchingService(0, m)
+    };
+    if svc == 0 {
+        return None;
+    }
+
+    // Apple Silicon MacBooks report total system load (mW) even on AC.
+    let telem = ioreg_prop(svc, "PowerTelemetryData");
+    let mut result = None;
+    if !telem.is_null() {
+        unsafe {
+            if CFGetTypeID(telem) == CFDictionaryGetTypeID() {
+                let dict: &NSDictionary<NSString, AnyObject> = &*(telem as *const NSDictionary<NSString, AnyObject>);
+                if let Some(obj) = dict.objectForKey(&NSString::from_str("SystemLoad")) {
+                    if let Some(mw) = cf_number_f64(Retained::as_ptr(&obj).cast()) {
+                        result = power_mw_to_w(mw);
+                    }
+                }
+            }
+            CFRelease(telem);
+        }
+    }
+
+    // Fallback (Intel MacBooks on battery): Voltage (mV) * |InstantAmperage| (mA).
+    if result.is_none() {
+        let v_ptr = ioreg_prop(svc, "Voltage");
+        let mut a_ptr = ioreg_prop(svc, "InstantAmperage");
+        if a_ptr.is_null() {
+            a_ptr = ioreg_prop(svc, "Amperage");
+        }
+        unsafe {
+            if let (Some(v), Some(a)) = (cf_number_f64(v_ptr), cf_number_i64(a_ptr)) {
+                result = power_vi_to_w(v, a);
+            }
+            if !v_ptr.is_null() {
+                CFRelease(v_ptr);
+            }
+            if !a_ptr.is_null() {
+                CFRelease(a_ptr);
+            }
+        }
+    }
+
+    unsafe { IOObjectRelease(svc) };
+    result
+}
+
 pub fn current() -> Stats {
     let (mem_used, mem_total) = memory();
     let (net_down, net_up) = crate::netspeed::rates();
-    Stats { cpu: cpu_usage(), mem_used, mem_total, temp: cpu_temp(), net_down, net_up }
+    Stats {
+        cpu: cpu_usage(),
+        mem_used,
+        mem_total,
+        temp: cpu_temp(),
+        power_w: system_power_w(),
+        net_down,
+        net_up,
+    }
 }
 
 /// Background loop (cheap: no subprocesses): network speed every second,
@@ -232,12 +343,21 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(500));
         let s = super::current();
         println!(
-            "cpu {:.0}%  mem {:.1}/{:.1} GB  temp {:?}",
+            "cpu {:.0}%  mem {:.1}/{:.1} GB  temp {:?}  power {:?}W",
             s.cpu * 100.0,
             s.mem_used as f64 / 1e9,
             s.mem_total as f64 / 1e9,
-            s.temp
+            s.temp,
+            s.power_w
         );
         assert!(s.mem_total > 0 && s.mem_used > 0);
+    }
+
+    #[test]
+    fn power_conversions() {
+        assert_eq!(super::power_mw_to_w(8450.0), Some(8.45));
+        assert_eq!(super::power_mw_to_w(0.0), None);
+        assert_eq!(super::power_vi_to_w(12000.0, -1000), Some(12.0));
+        assert_eq!(super::power_vi_to_w(12000.0, 1500), None);
     }
 }

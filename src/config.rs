@@ -24,6 +24,11 @@ pub struct Config {
     pub tab_camera: bool,
     pub tab_controls: bool,
     pub tab_drives: bool,
+    /// macOS: shelf + drives on one "files" tab
+    pub tab_files: bool,
+    pub tab_history: bool,
+    /// order of the tabs, by key ("music", "claude", "files", …)
+    pub tab_order: Vec<String>,
     // collapsed island
     pub hover_bounce: bool,
     pub claude_status: bool,
@@ -36,6 +41,14 @@ pub struct Config {
     pub banner_low_battery: bool,
     pub banner_levels: bool,
     pub banner_usb: bool,
+    pub banner_screenshot: bool,
+    /// little trackpad taps when pressing buttons in the island
+    pub haptics: bool,
+    /// look for a new version on GitHub once a day
+    pub auto_update: bool,
+    /// "notch" (the screen with the notch, else the main one) or "main"
+    /// (the screen with the menu bar)
+    pub display: String,
     // expanded island
     pub sysbar: bool,
     pub battery: bool,
@@ -63,6 +76,9 @@ impl Default for Config {
             tab_camera: true,
             tab_controls: true,
             tab_drives: true,
+            tab_files: true,
+            tab_history: true,
+            tab_order: TAB_KEYS.iter().map(|k| k.to_string()).collect(),
             hover_bounce: true,
             claude_status: true,
             camera_dot: true,
@@ -72,6 +88,10 @@ impl Default for Config {
             banner_low_battery: true,
             banner_levels: true,
             banner_usb: true,
+            banner_screenshot: true,
+            haptics: true,
+            auto_update: true,
+            display: "notch".into(),
             sysbar: true,
             battery: true,
             rgb_border: true,
@@ -82,9 +102,12 @@ impl Default for Config {
     }
 }
 
+/// Tab keys in their default order (macOS). Linux shows the ones it has.
+pub const TAB_KEYS: [&str; 9] = ["music", "claude", "files", "clipboard", "timer", "weather", "camera", "controls", "history"];
+
 /// Every boolean setting, by JSON key (the settings app builds its
 /// checkboxes from this, so the two never drift apart).
-pub const BOOL_KEYS: [&str; 21] = [
+pub const BOOL_KEYS: [&str; 26] = [
     "notch_enabled",
     "tab_music",
     "tab_claude",
@@ -95,6 +118,8 @@ pub const BOOL_KEYS: [&str; 21] = [
     "tab_camera",
     "tab_controls",
     "tab_drives",
+    "tab_files",
+    "tab_history",
     "hover_bounce",
     "claude_status",
     "camera_dot",
@@ -103,6 +128,9 @@ pub const BOOL_KEYS: [&str; 21] = [
     "banner_low_battery",
     "banner_levels",
     "banner_usb",
+    "banner_screenshot",
+    "haptics",
+    "auto_update",
     "sysbar",
     "battery",
     "rgb_border",
@@ -131,6 +159,8 @@ impl Config {
             "tab_camera" => &mut self.tab_camera,
             "tab_controls" => &mut self.tab_controls,
             "tab_drives" => &mut self.tab_drives,
+            "tab_files" => &mut self.tab_files,
+            "tab_history" => &mut self.tab_history,
             "hover_bounce" => &mut self.hover_bounce,
             "claude_status" => &mut self.claude_status,
             "camera_dot" => &mut self.camera_dot,
@@ -139,6 +169,9 @@ impl Config {
             "banner_low_battery" => &mut self.banner_low_battery,
             "banner_levels" => &mut self.banner_levels,
             "banner_usb" => &mut self.banner_usb,
+            "banner_screenshot" => &mut self.banner_screenshot,
+            "haptics" => &mut self.haptics,
+            "auto_update" => &mut self.auto_update,
             "sysbar" => &mut self.sysbar,
             "battery" => &mut self.battery,
             "rgb_border" => &mut self.rgb_border,
@@ -166,6 +199,22 @@ impl Config {
                 c.border_scope = s.into();
             }
         }
+        if let Some(a) = v.get("tab_order").and_then(Value::as_array) {
+            // known keys in the saved order, then any new tabs at the end
+            let mut order: Vec<String> = a.iter().filter_map(Value::as_str).filter(|k| TAB_KEYS.contains(k)).map(String::from).collect();
+            order.dedup();
+            for k in TAB_KEYS {
+                if !order.iter().any(|o| o == k) {
+                    order.push(k.to_string());
+                }
+            }
+            c.tab_order = order;
+        }
+        if let Some(s) = v.get("display").and_then(Value::as_str) {
+            if ["notch", "main"].contains(&s) {
+                c.display = s.into();
+            }
+        }
         if let Some(s) = v.get("border_color").and_then(Value::as_str) {
             if parse_hex(s).is_some() {
                 c.border_color = s.into();
@@ -183,6 +232,8 @@ impl Config {
         m.insert("border_style".into(), json!(self.border_style));
         m.insert("border_color".into(), json!(self.border_color));
         m.insert("border_scope".into(), json!(self.border_scope));
+        m.insert("tab_order".into(), json!(self.tab_order));
+        m.insert("display".into(), json!(self.display));
         Value::Object(m)
     }
 }

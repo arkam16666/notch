@@ -13,11 +13,13 @@ mod netspeed;
 mod player;
 mod power;
 mod privacy;
+mod screenshot;
 mod settings;
 mod shelf;
 mod status;
 mod sysinfo;
 mod tap;
+mod updater;
 mod usb;
 mod usb_kind;
 mod weather;
@@ -69,7 +71,7 @@ use player::{App, Cmd, Msg, Track};
 // ---------- layout constants ----------
 const EAR: f64 = 8.0; // concave "flare" where the island meets the top edge
 const WING: f64 = 42.0; // extra width on each side of the notch when collapsed
-const EXP_W: f64 = 650.0;
+const EXP_W: f64 = 700.0;
 const EXP_BODY_H: f64 = 144.0; // height below the notch when expanded
 /// Controls page: tiles, two sliders and the internet speed row.
 const CONTROLS_BODY_H: f64 = 188.0;
@@ -131,26 +133,81 @@ const Q_ROW_H: f64 = 36.0;
 enum Page {
     Music,
     Claude,
-    Shelf,
     Clipboard,
     Timer,
     Weather,
     Camera,
     Controls,
+    /// "ไฟล์": the shelf on top, drives and a file browser below
     Drives,
+    History,
 }
 
-const PAGES: [(Page, &str); 9] = [
-    (Page::Music, "music.note"),
-    (Page::Claude, "sparkle"),
-    (Page::Shelf, "tray.full.fill"),
-    (Page::Clipboard, "doc.on.clipboard"),
-    (Page::Timer, "timer"),
-    (Page::Weather, "cloud.sun.fill"),
-    (Page::Camera, "camera.fill"),
-    (Page::Controls, "switch.2"),
-    (Page::Drives, "externaldrive.fill"),
+/// Every tab: page, icon, settings key (`config::TAB_KEYS`), name.
+/// (The shelf has no tab of its own any more: it's the top of "files".)
+const PAGES: [(Page, &str, &str, &str); 9] = [
+    (Page::Music, "music.note", "music", "เพลง"),
+    (Page::Claude, "sparkle", "claude", "Claude"),
+    (Page::Drives, "folder.fill", "files", "ไฟล์"),
+    (Page::Clipboard, "doc.on.clipboard", "clipboard", "คลิปบอร์ด"),
+    (Page::Timer, "timer", "timer", "ตัวจับเวลา"),
+    (Page::Weather, "cloud.sun.fill", "weather", "อากาศ"),
+    (Page::Camera, "camera.fill", "camera", "กล้อง"),
+    (Page::Controls, "switch.2", "controls", "ควบคุม"),
+    (Page::History, "bell.fill", "history", "ประวัติแจ้งเตือน"),
 ];
+
+/// Notification history (bell tab).
+#[derive(Clone)]
+struct HistItem {
+    icon: &'static str,
+    color: (f64, f64, f64),
+    title: String,
+    detail: String,
+    /// "21:50"
+    time: String,
+    at: Instant,
+    action: HistAction,
+}
+
+#[derive(Clone, PartialEq)]
+enum HistAction {
+    None,
+    /// open this file (a screenshot)
+    Open(std::path::PathBuf),
+    /// show the files tab (a drive was plugged in)
+    Files,
+    /// install the offered update
+    Update,
+}
+
+const HIST_BODY_H: f64 = 244.0;
+const HIST_ROW: f64 = 40.0;
+const HIST_MAX: usize = 30;
+
+fn hist_rows(w: f64, top: f64, n: usize, scroll: f64) -> Vec<NSRect> {
+    (0..n).map(|i| rect(PAD - 6.0, top + 32.0 + i as f64 * HIST_ROW - scroll, w - 2.0 * PAD + 12.0, HIST_ROW - 4.0)).collect()
+}
+fn hist_area(w: f64, top: f64) -> NSRect {
+    rect(0.0, top + 30.0, w, HIST_BODY_H - 36.0)
+}
+fn hist_clear_rect(w: f64, top: f64) -> NSRect {
+    rect(w - PAD - 100.0, top + 8.0, 100.0, 18.0)
+}
+
+/// Files page: the shelf part on top (with files / empty).
+const SHELF_SEC: f64 = 118.0;
+const SHELF_SEC_EMPTY: f64 = 36.0;
+
+/// Files page: (top of the drives part, body height).
+fn files_geom(notch_h: f64, shelf_n: usize, vol_n: usize, browsing: bool) -> (f64, f64) {
+    if browsing {
+        return (notch_h, DRIVES_BODY_H);
+    }
+    let sec = if shelf_n == 0 { SHELF_SEC_EMPTY } else { SHELF_SEC };
+    let vols = 34.0 + vol_n.clamp(1, 3) as f64 * VOL_ROW + 8.0;
+    (notch_h + sec, sec + vols)
+}
 
 /// Storage page: volumes, then a small file browser.
 const DRIVES_BODY_H: f64 = 252.0;
@@ -174,8 +231,10 @@ fn eject_rect(row: NSRect) -> NSRect {
 fn file_rows(w: f64, top: f64, n: usize, scroll: f64) -> Vec<NSRect> {
     (0..n).map(|i| rect(PAD - 6.0, top + 44.0 + i as f64 * FILE_ROW - scroll, w - 2.0 * PAD + 12.0, FILE_ROW - 2.0)).collect()
 }
-fn drives_area(w: f64, top: f64, browsing: bool) -> NSRect {
-    if browsing { rect(0.0, top + 41.0, w, DRIVES_BODY_H - 47.0) } else { rect(0.0, top + 30.0, w, DRIVES_BODY_H - 36.0) }
+/// Scrolling list area of the drives part; `bottom` = island body bottom − margin.
+fn drives_area(w: f64, top: f64, bottom: f64, browsing: bool) -> NSRect {
+    let y = top + if browsing { 41.0 } else { 30.0 };
+    rect(0.0, y, w, (bottom - y).max(10.0))
 }
 fn browse_back_rect(top: f64) -> NSRect {
     rect(PAD - 10.0, top + 6.0, 30.0, 30.0)
@@ -334,6 +393,10 @@ enum Banner {
     TimerDone(u32),
     /// USB device plugged in (true) / out (false) — details in `usb_info`
     Usb(bool),
+    /// screenshot taken — details in `shot`; a card hanging under the notch
+    Shot,
+    /// new version: 0 offered, 1 installing, 2 failed, 3 already latest
+    Update(u8),
 }
 
 impl Banner {
@@ -344,6 +407,11 @@ impl Banner {
             Banner::LowBattery(_) => 4.0,
             Banner::TimerDone(_) => 6.0,
             Banner::Usb(_) => 4.5,
+            // stays until closed (✕) or deleted
+            Banner::Shot => f64::INFINITY,
+            Banner::Update(0) => 12.0,
+            Banner::Update(1) => f64::INFINITY,
+            Banner::Update(_) => 5.0,
             Banner::Volume(..) | Banner::Brightness(..) => 1.8,
         }
     }
@@ -353,16 +421,89 @@ impl Banner {
             Banner::LowBattery(_) => CHARGE_WING + 22.0,
             Banner::TimerDone(_) => CHARGE_WING,
             Banner::Usb(_) => USB_WING,
+            Banner::Shot => SHOT_WING,
+            Banner::Update(_) => 170.0,
             Banner::Volume(..) | Banner::Brightness(..) => LEVEL_WING,
         }
     }
     fn is_level(self) -> bool {
         matches!(self, Banner::Volume(..) | Banner::Brightness(..))
     }
+    /// glides out slowly instead of springing
+    fn slow(self) -> bool {
+        matches!(self, Banner::Usb(_) | Banner::Shot)
+    }
+}
+
+/// Screenshot card: each side of the notch, and the part under it.
+const SHOT_WING: f64 = 175.0;
+const SHOT_BODY: f64 = 98.0;
+
+/// The screenshot the card is showing.
+#[derive(Clone)]
+struct Shot {
+    path: std::path::PathBuf,
+    /// small copy for the card (and the drag image)
+    thumb: Retained<NSImage>,
+    /// pixels
+    dims: (usize, usize),
+    bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ShotBtn {
+    Copy,
+    Reveal,
+    Trash,
+    /// put the card away (the file stays)
+    Close,
+}
+
+/// Card layout (inner coordinates): thumbnail, then the buttons.
+fn shot_layout(w: f64, nh: f64, dims: (usize, usize)) -> (NSRect, [(ShotBtn, NSRect); 4]) {
+    let th = SHOT_BODY - 20.0;
+    let aspect = if dims.1 > 0 { dims.0 as f64 / dims.1 as f64 } else { 1.6 };
+    let tw = (th * aspect).clamp(th * 0.6, 150.0);
+    let thumb = rect(14.0, nh + 6.0, tw, th);
+    let x0 = thumb.origin.x + tw + 14.0;
+    let bw = ((w - 14.0 - x0) - 2.0 * 8.0) / 3.0;
+    let by = nh + SHOT_BODY - 14.0 - 28.0;
+    let btn = |i: usize| rect(x0 + i as f64 * (bw + 8.0), by, bw, 28.0);
+    let close = rect(w - 14.0 - 22.0, (nh - 22.0) / 2.0, 22.0, 22.0);
+    (thumb, [(ShotBtn::Copy, btn(0)), (ShotBtn::Reveal, btn(1)), (ShotBtn::Trash, btn(2)), (ShotBtn::Close, close)])
+}
+
+/// Load a screenshot for the card (decodes the full image once).
+fn load_shot(path: &std::path::Path) -> Option<Shot> {
+    let img = NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(&path.to_string_lossy()))?;
+    let reps = img.representations();
+    let dims = reps.firstObject().map(|r| (r.pixelsWide().max(0) as usize, r.pixelsHigh().max(0) as usize)).unwrap_or((0, 0));
+    let thumb = downscale(&img, 420.0).unwrap_or(img);
+    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    Some(Shot { path: path.to_path_buf(), thumb, dims, bytes })
 }
 /// Each side of the USB banner: as wide as its text needs, within limits.
 const USB_WING: f64 = 120.0;
 const USB_WING_MAX: f64 = 180.0;
+
+/// A light "bump" on Force Touch trackpads — like Apple's sliders when they
+/// hit the end. (Not on clicks: the trackpad already clicks, a second tap
+/// feels like a double click.)
+fn bump() {
+    if config::get().haptics {
+        use objc2_app_kit::NSHapticFeedbackPerformer;
+        objc2_app_kit::NSHapticFeedbackManager::defaultPerformer().performFeedbackPattern_performanceTime(
+            objc2_app_kit::NSHapticFeedbackPattern::Alignment,
+            objc2_app_kit::NSHapticFeedbackPerformanceTime::Now,
+        );
+    }
+}
+
+/// Did a slider just reach 0 or 100 %?
+fn hit_end(old: f64, new: f64) -> bool {
+    let end = |v: f64| v <= 0.0001 || v >= 0.9999;
+    end(new) && !end(old)
+}
 
 /// SF Symbol sized for small buttons (11 pt).
 fn small_symbol(name: &str) -> Option<Retained<NSImage>> {
@@ -642,6 +783,27 @@ struct State {
     usb_wing: f64,
     /// when the last USB banner ended (to fold it away slowly)
     usb_until: Option<Instant>,
+    shot: Option<Shot>,
+    shot_rx: Receiver<std::path::PathBuf>,
+    /// thumbnail pressed (drag it out, or click to open)
+    shot_press: Option<NSPoint>,
+    shot_hover: Option<ShotBtn>,
+    shot_msg: Option<(String, Instant)>,
+    /// screen choice the island was placed with (config "display")
+    display: String,
+    /// offered update, and what the update banner says
+    update: Option<updater::Update>,
+    update_msg: String,
+    update_rx: Receiver<updater::Update>,
+    /// manual "check for updates" result
+    update_check_rx: Option<Receiver<Result<Option<updater::Update>, String>>>,
+    /// download in progress → the new Notch.app
+    update_job: Option<Receiver<Result<std::path::PathBuf, String>>>,
+    /// newest first
+    history: Vec<HistItem>,
+    hist_unseen: usize,
+    hist_scroll: f64,
+    hist_hover: Option<usize>,
     /// clipboard history, newest first (memory only)
     clip: Vec<(String, Instant)>,
     clip_change: isize,
@@ -744,6 +906,14 @@ define_class!(
             let p = self.inner_point(event);
             let seeking = self.ivars().state.borrow().seek_drag.is_some();
             let vol = self.ivars().state.borrow().vol_drag.is_some();
+            let shot_press = self.ivars().state.borrow().shot_press;
+            if let Some(start) = shot_press {
+                if (p.x - start.x).abs() + (p.y - start.y).abs() > 4.0 {
+                    self.ivars().state.borrow_mut().shot_press = None;
+                    self.shot_drag_out(event);
+                }
+                return;
+            }
             let press = self.ivars().state.borrow().shelf_press;
             if let Some((idx, start)) = press {
                 if (p.x - start.x).abs() + (p.y - start.y).abs() > 4.0 {
@@ -756,6 +926,9 @@ define_class!(
                 let l = layout(self.inner_width(), self.ivars().state.borrow().geo.notch_h);
                 let v = slider_value(l.vol_track, p.x);
                 let mut st = self.ivars().state.borrow_mut();
+                if st.vol_drag.is_some_and(|old| hit_end(old, v)) {
+                    bump();
+                }
                 st.vol_drag = Some(v);
                 let _ = st.cmd_tx.send(Cmd::SetVolume(v));
                 drop(st);
@@ -771,6 +944,15 @@ define_class!(
 
         #[unsafe(method(mouseUp:))]
         fn mouse_up(&self, _event: &NSEvent) {
+            // a click (no drag) on the screenshot opens it
+            let shot = self.ivars().state.borrow_mut().shot_press.take();
+            if shot.is_some() {
+                let path = self.ivars().state.borrow().shot.as_ref().map(|s| s.path.clone());
+                if let Some(path) = path {
+                    NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())));
+                }
+                return;
+            }
             // a click (no drag) on a shelf item opens it
             let press = self.ivars().state.borrow_mut().shelf_press.take();
             if let Some((idx, _)) = press {
@@ -874,7 +1056,14 @@ define_class!(
             if self.ivars().state.borrow().detail.is_some() {
                 self.scroll_list(dy);
             } else {
-                if self.ivars().state.borrow().page == Page::Drives {
+                let page = self.ivars().state.borrow().page;
+                if page == Page::History {
+                    let mut st = self.ivars().state.borrow_mut();
+                    let max = (st.history.len() as f64 * HIST_ROW + 8.0 - (HIST_BODY_H - 36.0)).max(0.0);
+                    st.hist_scroll = (st.hist_scroll - dy).clamp(0.0, max);
+                    drop(st);
+                    self.setNeedsDisplay(true);
+                } else if page == Page::Drives {
                     self.scroll_drives(dy);
                 } else {
                     self.scroll_mview(dy);
@@ -915,6 +1104,7 @@ define_class!(
                 i
             };
             menu.addItem(&item("ตั้งค่า Notch…", sel!(openSettings:), Some(self)));
+            menu.addItem(&item(&format!("ตรวจหาอัปเดต (ตอนนี้ v{})", updater::current()), sel!(checkUpdate:), Some(self)));
             menu.addItem(&NSMenuItem::separatorItem(mtm));
             menu.addItem(&item("ออกจาก Notch", sel!(quitApp:), Some(self)));
             NSMenu::popUpContextMenu_withEvent_forView(&menu, event, self);
@@ -923,6 +1113,15 @@ define_class!(
         #[unsafe(method(quitApp:))]
         fn quit_app_action(&self, _sender: Option<&AnyObject>) {
             settings::quit_app(self.mtm());
+        }
+
+        #[unsafe(method(checkUpdate:))]
+        fn check_update(&self, _sender: Option<&AnyObject>) {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(updater::check());
+            });
+            self.ivars().state.borrow_mut().update_check_rx = Some(rx);
         }
 
         #[unsafe(method(openSettings:))]
@@ -952,7 +1151,7 @@ define_class!(
             }
             let sh = {
                 let st = self.ivars().state.borrow();
-                if st.expanded && st.page == Page::Shelf {
+                if st.expanded && st.page == Page::Drives && st.browse.is_none() {
                     shelf_rects(self.inner_width(), st.geo.notch_h, st.shelf.len()).iter().position(|r| contains(*r, p))
                 } else {
                     None
@@ -987,12 +1186,41 @@ define_class!(
                 self.ivars().state.borrow_mut().out_hover = oh;
                 self.setNeedsDisplay(true);
             }
+            let hh = {
+                let st = self.ivars().state.borrow();
+                if st.expanded && st.page == Page::History && contains(hist_area(self.inner_width(), st.geo.notch_h), p) {
+                    hist_rows(self.inner_width(), st.geo.notch_h, st.history.len(), st.hist_scroll)
+                        .iter()
+                        .position(|r| contains(*r, p))
+                        .filter(|i| st.history[*i].action != HistAction::None)
+                } else {
+                    None
+                }
+            };
+            if hh != self.ivars().state.borrow().hist_hover {
+                self.ivars().state.borrow_mut().hist_hover = hh;
+                self.setNeedsDisplay(true);
+            }
+            let sh = {
+                let st = self.ivars().state.borrow();
+                match (&st.shot, st.expanded, st.banner) {
+                    (Some(shot), false, Some((Banner::Shot, ..))) => {
+                        let (_, btns) = shot_layout(self.inner_width(), st.geo.notch_h, shot.dims);
+                        btns.iter().find(|(_, r)| contains(*r, p)).map(|(b, _)| *b)
+                    }
+                    _ => None,
+                }
+            };
+            if sh != self.ivars().state.borrow().shot_hover {
+                self.ivars().state.borrow_mut().shot_hover = sh;
+                self.setNeedsDisplay(true);
+            }
             let dh = {
                 let st = self.ivars().state.borrow();
                 if st.expanded && st.page == Page::Drives {
                     let w = self.inner_width();
-                    let top = st.geo.notch_h;
-                    let area = drives_area(w, top, st.browse.is_some());
+                    let (top, body) = files_geom(st.geo.notch_h, st.shelf.len(), st.drives.len(), st.browse.is_some());
+                    let area = drives_area(w, top, st.geo.notch_h + body - 6.0, st.browse.is_some());
                     match &st.browse {
                         _ if !contains(area, p) => None,
                         Some(b) => {
@@ -1642,22 +1870,63 @@ fn layout_split(w: f64, top: f64) -> Layout {
 /// Pages switched on in the settings app (never empty: falls back to Music).
 fn enabled_pages() -> Vec<(Page, &'static str)> {
     let c = config::get();
-    let v: Vec<_> = PAGES
+    let on = |p: Page| match p {
+        Page::Music => c.tab_music,
+        Page::Claude => c.tab_claude,
+        Page::Clipboard => c.tab_clipboard,
+        Page::Drives => c.tab_files,
+        Page::Timer => c.tab_timer,
+        Page::Weather => c.tab_weather,
+        Page::Camera => c.tab_camera,
+        Page::Controls => c.tab_controls,
+        Page::History => c.tab_history,
+    };
+    // in the order chosen in the settings
+    let v: Vec<_> = c
+        .tab_order
         .iter()
-        .copied()
-        .filter(|(p, _)| match p {
-            Page::Music => c.tab_music,
-            Page::Claude => c.tab_claude,
-            Page::Shelf => c.tab_shelf,
-            Page::Clipboard => c.tab_clipboard,
-            Page::Drives => c.tab_drives,
-            Page::Timer => c.tab_timer,
-            Page::Weather => c.tab_weather,
-            Page::Camera => c.tab_camera,
-            Page::Controls => c.tab_controls,
-        })
+        .filter_map(|k| PAGES.iter().find(|(_, _, key, _)| key == k))
+        .filter(|(p, ..)| on(*p))
+        .map(|(p, icon, ..)| (*p, *icon))
         .collect();
-    if v.is_empty() { vec![PAGES[0]] } else { v }
+    if v.is_empty() { vec![(PAGES[0].0, PAGES[0].1)] } else { v }
+}
+
+/// What goes into the history for a banner (levels don't).
+fn hist_item(b: Banner, st: &State) -> Option<HistItem> {
+    let (icon, color, title, detail, action) = match b {
+        Banner::Charging(p) => ("bolt.fill", CHARGE_GREEN, "เริ่มชาร์จ".to_string(), format!("แบต {p}%"), HistAction::None),
+        Banner::LowBattery(p) => ("battery.25", LOW_RED, "แบตเหลือน้อย".to_string(), format!("เหลือ {p}%"), HistAction::None),
+        Banner::TimerDone(m) => ("timer", TIMER_ORANGE, "หมดเวลา".to_string(), format!("ตั้งไว้ {m} นาที"), HistAction::None),
+        Banner::Usb(plugged) => {
+            let i = st.usb_info.as_ref()?;
+            let name = if i.name.is_empty() { i.detail.clone() } else if i.detail.is_empty() { i.name.clone() } else { format!("{} · {}", i.name, i.detail) };
+            let drive = matches!(i.kind, usb::Kind::FlashDrive | usb::Kind::ExternalDrive | usb::Kind::CardReader);
+            (
+                i.kind.symbol(),
+                if plugged { (0.45, 0.72, 1.0) } else { (0.7, 0.7, 0.7) },
+                if plugged { format!("เสียบ{}", i.kind.label()) } else { format!("ถอด{}แล้ว", i.kind.label()) },
+                name,
+                if plugged && drive { HistAction::Files } else { HistAction::None },
+            )
+        }
+        Banner::Shot => {
+            let shot = st.shot.as_ref()?;
+            let name = shot.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            ("camera.viewfinder", (0.85, 0.85, 0.9), "แคปหน้าจอ".to_string(), name, HistAction::Open(shot.path.clone()))
+        }
+        Banner::Update(0) => {
+            let u = st.update.as_ref()?;
+            ("arrow.down.circle.fill", (0.45, 0.72, 1.0), format!("Notch เวอร์ชันใหม่ {}", u.version), "คลิกเพื่ออัปเดต".to_string(), HistAction::Update)
+        }
+        Banner::Update(_) | Banner::Volume(..) | Banner::Brightness(..) => return None,
+    };
+    let time = chrono::Local::now().format("%H:%M").to_string();
+    Some(HistItem { icon, color, title, detail, time, at: Instant::now(), action })
+}
+
+fn page_name(p: Page) -> &'static str {
+    PAGES.iter().find(|(q, ..)| *q == p).map(|(_, _, _, n)| *n).unwrap_or("ชั้นวาง")
 }
 
 /// Menu pills in the strip left of the hardware notch (inner coords).
@@ -1761,11 +2030,27 @@ fn island_path(w: f64, h: f64, radius: f64) -> Retained<NSBezierPath> {
 /// playing, dim and flat while paused.
 /// Equaliser bars. With live `levels` (0..1 per band, from the audio tap)
 /// they dance to the music; otherwise a static "playing" / "paused" pattern.
+/// The cover's colour, made bright enough to show on the black island
+/// (a dark or black cover would give black bars — "black squares").
+fn visible_accent((r, g, b): (f64, f64, f64)) -> (f64, f64, f64) {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    if max < 0.08 || max - min < 0.06 {
+        // black / grey cover: plain light grey
+        return (0.82, 0.82, 0.85);
+    }
+    let k = if max < 0.7 { 0.7 / max } else { 1.0 };
+    let (r, g, b) = ((r * k).min(1.0), (g * k).min(1.0), (b * k).min(1.0));
+    // a touch towards white so it never reads as a dark block
+    let mix = |c: f64| c + (1.0 - c) * 0.15;
+    (mix(r), mix(g), mix(b))
+}
+
 fn draw_eq(r: NSRect, color: (f64, f64, f64), alpha: f64, playing: bool, levels: Option<[f64; 4]>) {
     const BARS: usize = 4;
     let gap = 2.0;
     let bw = (r.size.width - gap * (BARS - 1) as f64) / BARS as f64;
-    let col = rgb(color, alpha * if playing { 1.0 } else { 0.4 });
+    let col = rgb(visible_accent(color), alpha * if playing { 1.0 } else { 0.4 });
     for i in 0..BARS {
         let fi = i as f64;
         let v = match (playing, levels) {
@@ -1822,6 +2107,17 @@ struct Frame {
     timer_done: Option<Instant>,
     /// the USB device the current USB banner is about
     usb_info: Option<usb::Info>,
+    shot: Option<Shot>,
+    /// the screenshot card is out (collapsed island, taller than the notch)
+    shot_card: bool,
+    shot_hover: Option<ShotBtn>,
+    shot_msg: Option<String>,
+    history: Vec<HistItem>,
+    hist_unseen: usize,
+    hist_scroll: f64,
+    hist_hover: Option<usize>,
+    update_version: Option<String>,
+    update_msg: String,
     clip: Vec<(String, Instant)>,
     clip_hover: Option<usize>,
     clip_copied: Option<Instant>,
@@ -1942,7 +2238,8 @@ impl NotchView {
                 Page::Music if st.out_open => MUSIC_BODY_H.max(54.0 + (st.outputs.len() + st.out_bt.len()) as f64 * OUT_ROW_H),
                 Page::Music => MUSIC_BODY_H,
                 Page::Clipboard => CLIP_BODY_H,
-                Page::Drives => DRIVES_BODY_H,
+                Page::Drives => files_geom(g.notch_h, st.shelf.len(), st.drives.len(), st.browse.is_some()).1,
+                Page::History => HIST_BODY_H,
                 Page::Claude if st.ask_answer.is_some() || st.ask_pending => CLAUDE_CHAT_H,
                 Page::Claude => CLAUDE_BODY_H,
                 _ => EXP_BODY_H,
@@ -1954,7 +2251,8 @@ impl NotchView {
                 Some((b, ..)) => b.wing(),
                 None => WING,
             };
-            (g.notch_w + 2.0 * b, g.notch_h)
+            let extra = if matches!(st.banner, Some((Banner::Shot, ..))) { SHOT_BODY } else { 0.0 };
+            (g.notch_w + 2.0 * b, g.notch_h + extra)
         };
         let w = w + 2.0 * EAR;
         rect(
@@ -1978,6 +2276,32 @@ impl NotchView {
     }
 
     /// The click-through window that lights up the screen's edges.
+    /// Displays plugged in / out, rearranged, or "show on" changed in the
+    /// settings: move the island to the right screen.
+    fn screen_changed(&self) {
+        let geo = detect_geometry(self.mtm());
+        {
+            let mut st = self.ivars().state.borrow_mut();
+            let old = st.geo;
+            let same = old.screen.origin.x == geo.screen.origin.x
+                && old.screen.origin.y == geo.screen.origin.y
+                && old.screen.size.width == geo.screen.size.width
+                && old.screen.size.height == geo.screen.size.height
+                && old.notch_w == geo.notch_w
+                && old.notch_h == geo.notch_h;
+            if same {
+                return;
+            }
+            st.geo = geo;
+            // the screen-edge glow is sized to the screen: make a new one
+            if let Some((edge, _)) = st.edge.take() {
+                edge.orderOut(None);
+            }
+        }
+        self.relayout();
+        self.setNeedsDisplay(true);
+    }
+
     fn make_edge_window(&self) -> (Retained<NSWindow>, Vec<GlowLayers>) {
         let mtm = self.mtm();
         let screen = self.ivars().state.borrow().geo.screen;
@@ -2112,7 +2436,7 @@ impl NotchView {
         let frame = self.target_frame();
         let (win, usb_open, usb_close) = {
             let st = self.ivars().state.borrow();
-            let usb_open = !st.expanded && matches!(st.banner, Some((Banner::Usb(_), ..)));
+            let usb_open = !st.expanded && st.banner.is_some_and(|(b, ..)| b.slow());
             // the USB banner just ended → fold away slowly too
             let usb_close = !st.expanded && st.banner.is_none() && st.usb_until.is_some_and(|t| t.elapsed().as_secs_f64() < 1.0);
             (st.window.clone(), usb_open, usb_close)
@@ -2223,6 +2547,12 @@ impl NotchView {
             let st = self.ivars().state.borrow();
             (st.expanded, st.geo.notch_h, st.track.clone(), st.expanded_at.elapsed().as_secs_f64())
         };
+        if !expanded && matches!(self.ivars().state.borrow().banner, Some((Banner::Shot, ..))) {
+            return self.shot_click(p);
+        }
+        if !expanded && matches!(self.ivars().state.borrow().banner, Some((Banner::Update(0), ..))) {
+            return self.start_update();
+        }
         if !expanded {
             // a USB drive was just plugged in: clicking its banner opens it
             {
@@ -2294,12 +2624,21 @@ impl NotchView {
             self.ask_submit();
             return;
         }
-        if page == Page::Shelf && p.y > notch_h {
-            self.shelf_click(p);
+        if page == Page::History && p.y > notch_h {
+            self.history_click(p);
             return;
         }
         if page == Page::Drives && p.y > notch_h {
-            self.drives_click(p);
+            // files page: the shelf part on top, drives below
+            let dtop = {
+                let st = self.ivars().state.borrow();
+                files_geom(notch_h, st.shelf.len(), st.drives.len(), st.browse.is_some()).0
+            };
+            if p.y < dtop {
+                self.shelf_click(p);
+            } else {
+                self.drives_click(p);
+            }
             return;
         }
         if page == Page::Clipboard && p.y > notch_h {
@@ -2352,6 +2691,10 @@ impl NotchView {
                 }
                 Btn::Tab(page) => {
                     let mut st = self.ivars().state.borrow_mut();
+                    if page == Page::History {
+                        st.hist_unseen = 0;
+                        st.hist_scroll = 0.0;
+                    }
                     let changed = st.page != page;
                     if changed {
                         st.page = page;
@@ -2922,8 +3265,9 @@ impl NotchView {
                 }
             }
             shelf::save(&st.shelf);
-            if st.page != Page::Shelf {
-                st.page = Page::Shelf;
+            if st.page != Page::Drives || st.browse.is_some() {
+                st.page = Page::Drives;
+                st.browse = None;
                 st.page_changed = Instant::now();
             }
         }
@@ -2957,6 +3301,140 @@ impl NotchView {
             return self.setNeedsDisplay(true);
         }
         self.ivars().state.borrow_mut().shelf_press = Some((i, p));
+    }
+
+    fn shot_click(&self, p: NSPoint) {
+        let (shot, nh) = {
+            let st = self.ivars().state.borrow();
+            (st.shot.clone(), st.geo.notch_h)
+        };
+        let Some(shot) = shot else { return };
+        let (thumb, btns) = shot_layout(self.inner_width(), nh, shot.dims);
+        if contains(thumb, p) {
+            self.ivars().state.borrow_mut().shot_press = Some(p);
+            return;
+        }
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&shot.path.to_string_lossy()));
+        match btns.iter().find(|(_, r)| contains(*r, p)).map(|(b, _)| *b) {
+            Some(ShotBtn::Copy) => {
+                // the image itself (paste into chats, docs…)
+                let pb = objc2_app_kit::NSPasteboard::generalPasteboard();
+                pb.clearContents();
+                let png = shot.path.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
+                let ok = match std::fs::read(&shot.path) {
+                    Ok(bytes) if png => {
+                        let data = objc2_foundation::NSData::with_bytes(&bytes);
+                        pb.setData_forType(Some(&data), unsafe { objc2_app_kit::NSPasteboardTypePNG })
+                    }
+                    _ => NSImage::initWithContentsOfFile(NSImage::alloc(), &NSString::from_str(&shot.path.to_string_lossy()))
+                        .and_then(|i| i.TIFFRepresentation())
+                        .is_some_and(|d| pb.setData_forType(Some(&d), unsafe { objc2_app_kit::NSPasteboardTypeTIFF })),
+                };
+                let mut st = self.ivars().state.borrow_mut();
+                st.shot_msg = Some((if ok { "คัดลอกรูปแล้ว" } else { "คัดลอกไม่ได้" }.into(), Instant::now()));
+            }
+            Some(ShotBtn::Reveal) => {
+                NSWorkspace::sharedWorkspace().activateFileViewerSelectingURLs(&NSArray::from_retained_slice(&[url]));
+            }
+            Some(ShotBtn::Close) => {
+                let mut st = self.ivars().state.borrow_mut();
+                st.banner = None;
+                st.shot = None;
+                st.shot_hover = None;
+            }
+            Some(ShotBtn::Trash) => {
+                let _ = objc2_foundation::NSFileManager::defaultManager().trashItemAtURL_resultingItemURL_error(&url, None);
+                let mut st = self.ivars().state.borrow_mut();
+                st.banner = None;
+                st.shot = None;
+                st.shot_hover = None;
+            }
+            // empty space on the card: nothing (it stays until ✕ / ลบ)
+            None => return,
+        }
+        self.relayout();
+        self.setNeedsDisplay(true);
+    }
+
+    /// Drag the screenshot out of the card (into a chat, a folder, an app).
+    fn shot_drag_out(&self, event: &NSEvent) {
+        let (shot, nh) = {
+            let st = self.ivars().state.borrow();
+            (st.shot.clone(), st.geo.notch_h)
+        };
+        let Some(shot) = shot else { return };
+        let url = NSURL::fileURLWithPath(&NSString::from_str(&shot.path.to_string_lossy()));
+        let item = NSDraggingItem::initWithPasteboardWriter(NSDraggingItem::alloc(), ProtocolObject::from_ref(&*url));
+        let (thumb, _) = shot_layout(self.inner_width(), nh, shot.dims);
+        unsafe { item.setDraggingFrame_contents(rect(thumb.origin.x + EAR, thumb.origin.y, thumb.size.width, thumb.size.height), Some(&shot.thumb)) };
+        let items = NSArray::from_retained_slice(&[item]);
+        // (the card stays: drag it to as many places as you like)
+        self.beginDraggingSessionWithItems_event_source(&items, event, ProtocolObject::from_ref(self));
+    }
+
+    fn draw_shot_card(&self, w: f64, f: &Frame, a: f64) {
+        let Some(shot) = &f.shot else { return };
+        if a <= 0.0 {
+            return;
+        }
+        let nh = f.geo.notch_h;
+        let side = (w - f.geo.notch_w) / 2.0;
+        // top strip: what happened, and the image size
+        if let Some(i) = self.symbol("camera.viewfinder", 14.0, (1.0, 1.0, 1.0, 1.0)) {
+            draw_centered(&i, rect(12.0, 0.0, 24.0, nh), a, 1.0);
+        }
+        draw_text("แคปหน้าจอแล้ว", rect(40.0, (nh - 17.0) / 2.0, side - 46.0, 17.0), &font(13.0, unsafe { NSFontWeightSemibold }), &white(a), NSTextAlignment::Left);
+        let info = if shot.dims.0 > 0 { format!("{} × {}  ·  {}", shot.dims.0, shot.dims.1, drives::size(shot.bytes)) } else { drives::size(shot.bytes) };
+        draw_text(&info, rect(w - side + 8.0, (nh - 15.0) / 2.0, side - 22.0 - 30.0, 15.0), &font(11.0, unsafe { NSFontWeightMedium }), &white(0.6 * a), NSTextAlignment::Right);
+        // thumbnail
+        let (thumb, btns) = shot_layout(w, nh, shot.dims);
+        NSGraphicsContext::saveGraphicsState_class();
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(thumb, 8.0, 8.0).addClip();
+        if let Some(ctx) = NSGraphicsContext::currentContext() {
+            ctx.setImageInterpolation(NSImageInterpolation::High);
+        }
+        draw_image(&shot.thumb, thumb, NSRect::ZERO, a);
+        NSGraphicsContext::restoreGraphicsState_class();
+        let ring = NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(thumb, 8.0, 8.0);
+        ring.setLineWidth(1.0);
+        white(0.18 * a).setStroke();
+        ring.stroke();
+        // name + hint (or "copied")
+        let x0 = thumb.origin.x + thumb.size.width + 14.0;
+        let tw = w - 14.0 - x0;
+        let name = shot.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        draw_text(&name, rect(x0, nh + 8.0, tw, 16.0), &font(12.0, unsafe { NSFontWeightSemibold }), &white(0.9 * a), NSTextAlignment::Left);
+        match &f.shot_msg {
+            Some(m) => draw_text(m, rect(x0, nh + 26.0, tw, 15.0), &font(11.0, unsafe { NSFontWeightSemibold }), &rgb(CHARGE_GREEN, a), NSTextAlignment::Left),
+            None => draw_text("ลากรูปไปวางได้หลายที่ · คลิกเพื่อเปิด · ✕ เพื่อเก็บ", rect(x0, nh + 26.0, tw, 15.0), &font(11.0, 0.0), &white(0.5 * a), NSTextAlignment::Left),
+        }
+        for (b, r) in btns {
+            let hovered = f.shot_hover == Some(b);
+            if b == ShotBtn::Close {
+                fill_circle(center(r), 11.0, &white(if hovered { 0.24 } else { 0.12 } * a));
+                if let Some(i) = self.symbol("xmark", 9.5, (1.0, 1.0, 1.0, if hovered { 1.0 } else { 0.75 })) {
+                    draw_centered(&i, r, a, 1.0);
+                }
+                continue;
+            }
+            let (label, icon, danger) = match b {
+                ShotBtn::Copy => ("คัดลอก", "doc.on.doc", false),
+                ShotBtn::Reveal => ("Finder", "folder", false),
+                ShotBtn::Trash => ("ลบ", "trash", true),
+                ShotBtn::Close => continue,
+            };
+            let bg = if hovered && danger { rgb(LOW_RED, 0.85 * a) } else { white(if hovered { 0.2 } else { 0.11 } * a) };
+            fill_round(r, r.size.height / 2.0, &bg);
+            let col = if danger && !hovered { LOW_RED } else { (1.0, 1.0, 1.0) };
+            let lf = font(11.5, unsafe { NSFontWeightSemibold });
+            let tw = text_width(label, &lf);
+            let total = 16.0 + tw;
+            let bx = r.origin.x + (r.size.width - total) / 2.0;
+            if let Some(i) = self.symbol(icon, 11.0, (col.0, col.1, col.2, 1.0)) {
+                draw_centered(&i, rect(bx, r.origin.y, 12.0, r.size.height), a, 1.0);
+            }
+            draw_text(label, rect(bx + 16.0, r.origin.y + (r.size.height - 15.0) / 2.0, tw + 4.0, 15.0), &lf, &rgb(col, a), NSTextAlignment::Left);
+        }
     }
 
     fn shelf_drag_out(&self, idx: usize, event: &NSEvent) {
@@ -3308,12 +3786,18 @@ impl NotchView {
         match which {
             Ctl::Volume => {
                 let v = slider_value(l.vol_track, p.x);
+                if hit_end(c.volume, v) {
+                    bump();
+                }
                 c.volume = v;
                 c.muted = false;
                 let _ = st.action_tx.send(controls::Action::Volume(v));
             }
             Ctl::Brightness => {
                 let v = slider_value(l.bri_track, p.x);
+                if hit_end(c.brightness.unwrap_or(0.5), v) {
+                    bump();
+                }
                 c.brightness = Some(v);
                 controls::set_brightness(v);
             }
@@ -3359,6 +3843,13 @@ impl NotchView {
                 if !pages.iter().any(|(p, _)| *p == st.page) {
                     st.page = pages[0].0;
                 }
+                // "show on" may have changed
+                let display_changed = st.display != cfg.display;
+                st.display = cfg.display.clone();
+                drop(st);
+                if display_changed {
+                    self.screen_changed();
+                }
                 changed_shape = true;
                 redraw = true;
             }
@@ -3402,6 +3893,13 @@ impl NotchView {
                 }
                 if st.out_switch_to.is_some() || st.bt_busy.is_some() {
                     redraw = true; // spinner
+                }
+            }
+            if config_tick && st.shot.as_ref().is_some_and(|s| !s.path.exists()) {
+                st.shot = None;
+                if matches!(st.banner, Some((Banner::Shot, ..))) {
+                    st.banner = None;
+                    changed_shape = true;
                 }
             }
             if config_tick && st.expanded && st.page == Page::Controls {
@@ -3606,6 +4104,52 @@ impl NotchView {
                 st.drives_at = None;
                 redraw = true;
             }
+            while let Ok(u) = st.update_rx.try_recv() {
+                st.update = Some(u);
+                new_banner = Some(Banner::Update(0));
+            }
+            if let Some(r) = st.update_check_rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                st.update_check_rx = None;
+                new_banner = Some(match r {
+                    Ok(Some(u)) => {
+                        st.update = Some(u);
+                        Banner::Update(0)
+                    }
+                    Ok(None) => {
+                        st.update_msg = format!("v{}", updater::current());
+                        Banner::Update(3)
+                    }
+                    Err(e) => {
+                        st.update_msg = e;
+                        Banner::Update(2)
+                    }
+                });
+            }
+            if let Some(r) = st.update_job.as_ref().and_then(|rx| rx.try_recv().ok()) {
+                st.update_job = None;
+                match r.and_then(|new_app| {
+                    let app = updater::this_app().ok_or("ไม่ได้รันจาก Notch.app")?;
+                    updater::swap_after_exit(&new_app, &app, std::process::id(), true)
+                }) {
+                    Ok(()) => {
+                        // the swap script waits for us to quit, then opens the new one
+                        drop(st);
+                        settings::quit_app(self.mtm());
+                        return;
+                    }
+                    Err(e) => {
+                        st.update_msg = e;
+                        new_banner = Some(Banner::Update(2));
+                    }
+                }
+            }
+            while let Ok(path) = st.shot_rx.try_recv() {
+                if let Some(shot) = load_shot(&path) {
+                    st.shot = Some(shot);
+                    st.shot_msg = None;
+                    new_banner = Some(Banner::Shot);
+                }
+            }
             for ev in usb::take_events() {
                 let (info, plugged) = match ev {
                     usb::Event::Plugged(i) => (i, true),
@@ -3669,7 +4213,16 @@ impl NotchView {
                 Banner::Volume(..) | Banner::Brightness(..) => cfg.banner_levels,
                 Banner::TimerDone(_) => true,
                 Banner::Usb(_) => cfg.banner_usb,
+                Banner::Shot => cfg.banner_screenshot,
+                Banner::Update(_) => true,
             });
+            if let Some(item) = new_banner.and_then(|b| hist_item(b, &st)) {
+                st.history.insert(0, item);
+                st.history.truncate(HIST_MAX);
+                if !(st.expanded && st.page == Page::History) {
+                    st.hist_unseen += 1;
+                }
+            }
             if let Some(nb) = new_banner.filter(|_| !st.expanded) {
                 let now = Instant::now();
                 st.banner = Some(match st.banner {
@@ -3687,15 +4240,29 @@ impl NotchView {
                 });
                 redraw = true;
             }
-            if let Some((b, _, updated)) = st.banner {
+            if let Some((b, since, updated)) = st.banner {
                 if updated.elapsed().as_secs_f64() > b.secs() || st.expanded {
-                    if matches!(b, Banner::Usb(_)) {
+                    if b.slow() {
                         st.usb_until = Some(Instant::now());
                     }
                     st.banner = None;
                     changed_shape = true;
+                } else if b != Banner::Shot || since.elapsed().as_secs_f64() < 1.6 {
+                    redraw = true; // fill animations / fade (the resting card needs none)
+                }
+            }
+            if st.shot_msg.as_ref().is_some_and(|(_, t)| t.elapsed().as_secs_f64() < 1.8) {
+                redraw = true;
+            }
+            // a screenshot card stays until it's closed: back it comes after
+            // the island was opened or another banner took its place
+            if st.banner.is_none() && !st.expanded && st.shot.is_some() {
+                if cfg.banner_screenshot {
+                    let now = Instant::now();
+                    st.banner = Some((Banner::Shot, now, now));
+                    changed_shape = true;
                 } else {
-                    redraw = true; // fill animations / fade
+                    st.shot = None;
                 }
             }
             if let Some((ctl, at)) = st.pending_tile {
@@ -3821,8 +4388,19 @@ impl NotchView {
         self.tick_camera();
         self.tick_ask();
         if self.tick_eq() {
-            // only repaint the little bars, not the whole island
-            self.setNeedsDisplayInRect(self.eq_dirty_rect());
+            // only repaint the little bars, not the whole island — but only
+            // where the bars are actually on screen: on another page (or
+            // while pages cross-fade) that patch would be wiped to black
+            let (bars_shown, fading) = {
+                let st = self.ivars().state.borrow();
+                let on_player = st.page == Page::Music && !st.out_open && st.mview == MView::Player && st.track.is_some();
+                (if st.expanded { on_player } else { st.banner.is_none() }, st.page_changed.elapsed().as_secs_f64() < 0.5)
+            };
+            if bars_shown && !fading {
+                self.setNeedsDisplayInRect(self.eq_dirty_rect());
+            } else if bars_shown {
+                self.setNeedsDisplay(true);
+            }
         }
         if self.update_hover() {
             changed_shape = true;
@@ -3913,6 +4491,16 @@ impl NotchView {
             eq: st.tap.as_ref().map(|_| st.eq_levels),
             sys: st.sys,
             speed: st.speed.clone(),
+            shot: st.shot.clone(),
+            shot_card: !st.expanded && matches!(st.banner, Some((Banner::Shot, ..))),
+            shot_hover: st.shot_hover,
+            history: if st.expanded && st.page == Page::History { st.history.clone() } else { Vec::new() },
+            hist_unseen: st.hist_unseen,
+            hist_scroll: st.hist_scroll,
+            hist_hover: st.hist_hover,
+            update_version: st.update.as_ref().map(|u| u.version.clone()),
+            update_msg: st.update_msg.clone(),
+            shot_msg: st.shot_msg.clone().filter(|(_, t)| t.elapsed().as_secs_f64() < 1.6).map(|(m, _)| m),
             speed_since: st.speed_since,
             limits: st.limits.clone(),
             shelf: st.shelf.clone(),
@@ -3957,8 +4545,9 @@ impl NotchView {
         let w = full_w - 2.0 * EAR;
 
         // How far we are into the expand animation (0 = collapsed, 1 = open).
-        let t = ((h - f.geo.notch_h) / EXP_BODY_H).clamp(0.0, 1.0);
-        let radius = 10.0 + 14.0 * t;
+        // (the screenshot card is taller than the notch but not "open")
+        let t = if f.shot_card { 0.0 } else { ((h - f.geo.notch_h) / EXP_BODY_H).clamp(0.0, 1.0) };
+        let radius = if f.shot_card { 10.0 + 10.0 * ((h - f.geo.notch_h) / SHOT_BODY).clamp(0.0, 1.0) } else { 10.0 + 14.0 * t };
 
         // ----- body -----
         let body = island_path(full_w, h, radius);
@@ -3995,7 +4584,7 @@ impl NotchView {
                 }
             }
         }
-        if partial && t >= 0.999 && !f.drop_hover {
+        if partial && t >= 0.999 && !f.drop_hover && f.page_t >= 0.999 {
             // only what the partial repaints are for
             if f.page == Page::Music && f.track.is_some() && !f.out_open {
                 draw_eq(l.eq, f.accent, 1.0, animate_eq, f.eq);
@@ -4010,7 +4599,7 @@ impl NotchView {
             let age = since.elapsed().as_secs_f64();
             let left = b.secs() - updated.elapsed().as_secs_f64();
             // fade in once the island has grown, fade out at the end
-            let a = if matches!(b, Banner::Usb(_)) {
+            let a = if b.slow() {
                 // slower: wait for the slow glide, then fade in / out gently
                 ((age - 0.4) / 0.6).clamp(0.0, 1.0) * ((left - 0.05) / 0.5).clamp(0.0, 1.0)
             } else {
@@ -4023,6 +4612,8 @@ impl NotchView {
                 Banner::Brightness(v, dir) => self.draw_level(w, f.geo, a, v, false, dir, false, updated.elapsed().as_secs_f64()),
                 Banner::TimerDone(m) => self.draw_timer_banner(w, f.geo, a, m),
                 Banner::Usb(plugged) => self.draw_usb_banner(w, f.geo, a, plugged, f.usb_info.as_ref()),
+                Banner::Shot => self.draw_shot_card(w, &f, a),
+                Banner::Update(state) => self.draw_update_banner(w, &f, a, state),
             }
         }
         if f.banner.is_none()
@@ -4117,9 +4708,14 @@ impl NotchView {
             match f.page {
                 Page::Music => self.draw_expanded(&f, &l, w, a),
                 Page::Claude => self.draw_claude(&f, w, a),
-                Page::Shelf => self.draw_shelf(&f, w, a),
                 Page::Clipboard => self.draw_clipboard(&f, w, a),
-                Page::Drives => self.draw_drives(&f, w, a),
+                Page::Drives => {
+                    if f.browse.is_none() {
+                        self.draw_shelf(&f, w, a);
+                    }
+                    self.draw_drives(&f, w, a)
+                }
+                Page::History => self.draw_history(&f, w, a),
                 Page::Timer => self.draw_timer(&f, w, a),
                 Page::Weather => self.draw_weather(&f, w, a),
                 Page::Camera => self.draw_camera(&f, w, a),
@@ -4129,6 +4725,7 @@ impl NotchView {
             if f.drop_hover {
                 self.draw_drop_zone(&f, w, ((t - 0.35) / 0.65).clamp(0.0, 1.0));
             }
+            self.draw_tab_tip(&f, a);
         }
 
         NSGraphicsContext::restoreGraphicsState_class();
@@ -4755,9 +5352,10 @@ impl NotchView {
 
     fn drives_click(&self, p: NSPoint) {
         let w = self.inner_width();
-        let (top, browse, vols, scroll) = {
+        let (top, bottom, browse, vols, scroll) = {
             let st = self.ivars().state.borrow();
-            (st.geo.notch_h, st.browse.clone(), st.drives.clone(), st.drive_scroll)
+            let (top, body) = files_geom(st.geo.notch_h, st.shelf.len(), st.drives.len(), st.browse.is_some());
+            (top, st.geo.notch_h + body - 6.0, st.browse.clone(), st.drives.clone(), st.drive_scroll)
         };
         match browse {
             Some(b) => {
@@ -4773,7 +5371,7 @@ impl NotchView {
                 } else if contains(finder_rect(w, top), p) {
                     let url = NSURL::fileURLWithPath(&NSString::from_str(&b.path.to_string_lossy()));
                     NSWorkspace::sharedWorkspace().openURL(&url);
-                } else if contains(drives_area(w, top, true), p) {
+                } else if contains(drives_area(w, top, bottom, true), p) {
                     if let Ok(entries) = &b.entries {
                         if let Some(i) = file_rows(w, top, entries.len(), scroll).iter().position(|r| contains(*r, p)) {
                             let e = entries[i].clone();
@@ -4788,7 +5386,7 @@ impl NotchView {
                 }
             }
             None => {
-                if !contains(drives_area(w, top, false), p) {
+                if !contains(drives_area(w, top, bottom, false), p) {
                     return;
                 }
                 let rows = vol_rows(w, top, vols.len(), scroll);
@@ -4815,19 +5413,23 @@ impl NotchView {
     }
 
     fn scroll_drives(&self, dy: f64) {
+        let w = self.inner_width();
         let mut st = self.ivars().state.borrow_mut();
-        let (rows, row_h, view_h) = match &st.browse {
-            Some(b) => (b.entries.as_ref().map(|e| e.len()).unwrap_or(0), FILE_ROW, DRIVES_BODY_H - 52.0),
-            None => (st.drives.len(), VOL_ROW, DRIVES_BODY_H - 40.0),
+        let (top, body) = files_geom(st.geo.notch_h, st.shelf.len(), st.drives.len(), st.browse.is_some());
+        let view_h = drives_area(w, top, st.geo.notch_h + body - 6.0, st.browse.is_some()).size.height;
+        let (rows, row_h) = match &st.browse {
+            Some(b) => (b.entries.as_ref().map(|e| e.len()).unwrap_or(0), FILE_ROW),
+            None => (st.drives.len(), VOL_ROW),
         };
-        let max = (rows as f64 * row_h - view_h).max(0.0);
+        let max = (rows as f64 * row_h + 8.0 - view_h).max(0.0);
         st.drive_scroll = (st.drive_scroll - dy).clamp(0.0, max);
         drop(st);
         self.setNeedsDisplay(true);
     }
 
     fn draw_drives(&self, f: &Frame, w: f64, a: f64) {
-        let top = f.geo.notch_h;
+        let (top, body) = files_geom(f.geo.notch_h, f.shelf.len(), f.drives.len(), f.browse.is_some());
+        let bottom = f.geo.notch_h + body - 6.0;
         let ws = NSWorkspace::sharedWorkspace();
         let blue = (CC_BLUE.0 + 0.25, CC_BLUE.1 + 0.2, 1.0);
         let Some(b) = &f.browse else {
@@ -4836,7 +5438,7 @@ impl NotchView {
             if let Some(m) = &f.drive_msg {
                 draw_text(m, rect(PAD + 120.0, top + 9.0, w - 2.0 * PAD - 120.0, 16.0), &font(11.5, unsafe { NSFontWeightMedium }), &rgb(CHARGE_GREEN, a), NSTextAlignment::Right);
             }
-            let area = drives_area(w, top, false);
+            let area = drives_area(w, top, bottom, false);
             NSGraphicsContext::saveGraphicsState_class();
             NSBezierPath::clipRect(area);
             for (i, r) in vol_rows(w, top, f.drives.len(), f.drive_scroll).iter().enumerate() {
@@ -4898,7 +5500,7 @@ impl NotchView {
         draw_text("เปิดใน Finder", rect(fin.origin.x, fin.origin.y + 5.0, fin.size.width, 15.0), &font(11.5, unsafe { NSFontWeightMedium }), &white(0.85 * a), NSTextAlignment::Center);
         white(0.08 * a).setFill();
         NSBezierPath::fillRect(rect(PAD - 6.0, top + 39.0, w - 2.0 * PAD + 12.0, 1.0));
-        let area = drives_area(w, top, true);
+        let area = drives_area(w, top, bottom, true);
         let entries = match &b.entries {
             Ok(e) => e,
             Err(msg) => {
@@ -4935,6 +5537,168 @@ impl NotchView {
         NSGraphicsContext::restoreGraphicsState_class();
     }
 
+    /// Download the offered update; the tick swaps it in and restarts.
+    fn start_update(&self) {
+        let mut st = self.ivars().state.borrow_mut();
+        let Some(u) = st.update.clone() else { return };
+        if st.update_job.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if updater::this_app().is_none() {
+            st.update_msg = "ต้องเปิดจาก Notch.app ถึงจะอัปเดตเองได้".into();
+            st.banner = Some((Banner::Update(2), now, now));
+        } else {
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(updater::download(&u));
+            });
+            st.update_job = Some(rx);
+            st.banner = Some((Banner::Update(1), now, now));
+        }
+        drop(st);
+        self.relayout();
+        self.setNeedsDisplay(true);
+    }
+
+    fn draw_update_banner(&self, w: f64, f: &Frame, a: f64, state: u8) {
+        if a <= 0.0 {
+            return;
+        }
+        let nh = f.geo.notch_h;
+        let side = (w - f.geo.notch_w) / 2.0;
+        let (icon, col) = match state {
+            2 => ("exclamationmark.circle.fill", LOW_RED),
+            3 => ("checkmark.circle.fill", CHARGE_GREEN),
+            _ => ("arrow.down.circle.fill", (0.45, 0.72, 1.0)),
+        };
+        if let Some(i) = self.symbol(icon, 15.0, (col.0, col.1, col.2, 1.0)) {
+            draw_centered(&i, rect(12.0, 0.0, 24.0, nh), a, 1.0);
+        }
+        let label = match state {
+            0 => "Notch เวอร์ชันใหม่",
+            1 => "กำลังอัปเดต…",
+            2 => "อัปเดตไม่สำเร็จ",
+            _ => "เป็นเวอร์ชันล่าสุดแล้ว",
+        };
+        draw_text(label, rect(40.0, (nh - 17.0) / 2.0, side - 46.0, 17.0), &font(13.0, unsafe { NSFontWeightSemibold }), &white(a), NSTextAlignment::Left);
+        let x = w - side + 8.0;
+        let tw = side - 22.0;
+        match state {
+            0 => {
+                let v = f.update_version.clone().unwrap_or_default();
+                draw_text(&format!("v{} → v{v}", updater::current()), rect(x, nh / 2.0 - 15.0, tw, 15.0), &font(12.0, unsafe { NSFontWeightSemibold }), &white(0.92 * a), NSTextAlignment::Right);
+                draw_text("คลิกเพื่ออัปเดต", rect(x, nh / 2.0 + 0.5, tw, 14.0), &font(10.5, 0.0), &rgb((0.55, 0.78, 1.0), a), NSTextAlignment::Right);
+            }
+            1 => {
+                let v = f.update_version.clone().unwrap_or_default();
+                draw_text(&format!("v{v}"), rect(x, (nh - 15.0) / 2.0, tw, 15.0), &font(12.0, unsafe { NSFontWeightMedium }), &white(0.7 * a), NSTextAlignment::Right);
+            }
+            _ => {
+                draw_text(&f.update_msg, rect(x, (nh - 15.0) / 2.0, tw, 15.0), &font(11.5, unsafe { NSFontWeightMedium }), &white(0.75 * a), NSTextAlignment::Right);
+            }
+        }
+    }
+
+    fn history_click(&self, p: NSPoint) {
+        let w = self.inner_width();
+        let mut st = self.ivars().state.borrow_mut();
+        let top = st.geo.notch_h;
+        if !st.history.is_empty() && contains(hist_clear_rect(w, top), p) {
+            st.history.clear();
+            st.hist_scroll = 0.0;
+            st.hist_hover = None;
+        } else if contains(hist_area(w, top), p) {
+            let rows = hist_rows(w, top, st.history.len(), st.hist_scroll);
+            let Some(i) = rows.iter().position(|r| contains(*r, p)) else { return };
+            match st.history[i].action.clone() {
+                HistAction::Open(path) if path.exists() => {
+                    drop(st);
+                    NSWorkspace::sharedWorkspace().openURL(&NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy())));
+                    return;
+                }
+                HistAction::Update => {
+                    drop(st);
+                    self.set_expanded(false);
+                    self.start_update();
+                    return;
+                }
+                HistAction::Files => {
+                    st.page = Page::Drives;
+                    st.browse = None;
+                    st.page_changed = Instant::now();
+                    st.drives_at = None;
+                    drop(st);
+                    self.relayout();
+                    self.setNeedsDisplay(true);
+                    return;
+                }
+                _ => return,
+            }
+        }
+        drop(st);
+        self.setNeedsDisplay(true);
+    }
+
+    fn draw_history(&self, f: &Frame, w: f64, a: f64) {
+        let top = f.geo.notch_h;
+        let n = f.history.len();
+        draw_text(
+            &if n == 0 { "ประวัติแจ้งเตือน".to_string() } else { format!("ประวัติแจ้งเตือน · {n}") },
+            rect(PAD, top + 9.0, 220.0, 16.0),
+            &font(12.0, unsafe { NSFontWeightMedium }),
+            &white(0.5 * a),
+            NSTextAlignment::Left,
+        );
+        if n == 0 {
+            if let Some(i) = self.symbol("bell.slash", 24.0, (1.0, 1.0, 1.0, 0.3)) {
+                draw_centered(&i, rect(0.0, top + 70.0, w, 34.0), a, 1.0);
+            }
+            draw_text("ยังไม่มีแจ้งเตือน", rect(0.0, top + 110.0, w, 18.0), &font(13.0, 0.0), &white(0.55 * a), NSTextAlignment::Center);
+            draw_text("เสียบ USB แคปหน้าจอ ชาร์จแบต ตัวจับเวลา … จะเก็บไว้ที่นี่", rect(0.0, top + 130.0, w, 16.0), &font(11.5, 0.0), &white(0.35 * a), NSTextAlignment::Center);
+            return;
+        }
+        draw_text("ล้างทั้งหมด", hist_clear_rect(w, top), &font(11.5, unsafe { NSFontWeightMedium }), &white(0.5 * a), NSTextAlignment::Right);
+        let area = hist_area(w, top);
+        NSGraphicsContext::saveGraphicsState_class();
+        NSBezierPath::clipRect(area);
+        for (i, r) in hist_rows(w, top, n, f.hist_scroll).iter().enumerate() {
+            if r.origin.y > area.origin.y + area.size.height || r.origin.y + r.size.height < area.origin.y {
+                continue;
+            }
+            let it = &f.history[i];
+            if f.hist_hover == Some(i) {
+                fill_round(*r, 10.0, &white(0.07 * a));
+            }
+            let c = NSPoint::new(r.origin.x + 22.0, r.origin.y + r.size.height / 2.0);
+            fill_circle(c, 14.0, &white(0.08 * a));
+            if let Some(img) = self.symbol(it.icon, 13.0, (it.color.0, it.color.1, it.color.2, 1.0)) {
+                draw_centered(&img, rect(c.x - 14.0, c.y - 14.0, 28.0, 28.0), a, 1.0);
+            }
+            let tx = r.origin.x + 46.0;
+            let tw = r.size.width - 46.0 - 80.0;
+            draw_text(&it.title, rect(tx, r.origin.y + 3.0, tw, 16.0), &font(12.5, unsafe { NSFontWeightSemibold }), &white(0.92 * a), NSTextAlignment::Left);
+            draw_text(&it.detail, rect(tx, r.origin.y + 19.0, tw, 15.0), &font(11.0, 0.0), &white(0.5 * a), NSTextAlignment::Left);
+            let secs = it.at.elapsed().as_secs();
+            let when = if secs < 60 { "เมื่อกี้".to_string() } else if secs < 3600 { format!("{} นาที", secs / 60) } else { it.time.clone() };
+            draw_text(&when, rect(r.origin.x + r.size.width - 80.0, r.origin.y + 11.0, 70.0, 15.0), &font(11.0, 0.0), &white(0.4 * a), NSTextAlignment::Right);
+        }
+        NSGraphicsContext::restoreGraphicsState_class();
+    }
+
+    /// Name of the tab under the pointer, in a small pill under it.
+    fn draw_tab_tip(&self, f: &Frame, a: f64) {
+        let Some(Btn::Tab(page)) = f.hover else { return };
+        let Some((_, r)) = tab_rects(f.geo.notch_h).into_iter().find(|(p, _)| *p == page) else { return };
+        let name = page_name(page);
+        let tf = font(11.0, unsafe { NSFontWeightSemibold });
+        let tw = text_width(name, &tf) + 18.0;
+        let x = (r.origin.x + r.size.width / 2.0 - tw / 2.0).max(4.0);
+        let pill = rect(x, f.geo.notch_h + 2.0, tw, 20.0);
+        fill_round(pill, 10.0, &rgb((0.2, 0.2, 0.22), 0.97 * a));
+        draw_text(name, rect(pill.origin.x, pill.origin.y + 3.0, pill.size.width, 14.0), &tf, &white(a), NSTextAlignment::Center);
+    }
+
     fn clip_click(&self, p: NSPoint) {
         let w = self.inner_width();
         let mut st = self.ivars().state.borrow_mut();
@@ -4962,12 +5726,12 @@ impl NotchView {
             &white(0.5 * a),
             NSTextAlignment::Left,
         );
+        // divider between the shelf part and the drives part
+        let sec = if n == 0 { SHELF_SEC_EMPTY } else { SHELF_SEC };
+        white(0.08 * a).setFill();
+        NSBezierPath::fillRect(rect(PAD - 6.0, top + sec - 3.0, w - 2.0 * PAD + 12.0, 1.0));
         if n == 0 {
-            if let Some(i) = self.symbol("tray", 24.0, (1.0, 1.0, 1.0, 0.3)) {
-                draw_centered(&i, rect(0.0, top + 38.0, w, 34.0), a, 1.0);
-            }
-            draw_text("ลากไฟล์มาวางที่ notch ฝั่งซ้าย เพื่อพักไว้ที่นี่", rect(0.0, top + 78.0, w, 18.0), &font(13.0, 0.0), &white(0.55 * a), NSTextAlignment::Center);
-            draw_text("แล้วค่อยลากออกไปวางที่ไหนก็ได้", rect(0.0, top + 97.0, w, 16.0), &font(11.5, 0.0), &white(0.35 * a), NSTextAlignment::Center);
+            draw_text("ลากไฟล์มาวางที่ notch ฝั่งซ้ายเพื่อพักไว้ แล้วค่อยลากออกไปวางที่ไหนก็ได้", rect(PAD + 110.0, top + 10.0, w - 2.0 * PAD - 110.0, 16.0), &font(11.5, 0.0), &white(0.35 * a), NSTextAlignment::Right);
             return;
         }
         draw_text("ล้างทั้งหมด", shelf_clear_rect(w, top), &font(11.5, unsafe { NSFontWeightMedium }), &white(0.5 * a), NSTextAlignment::Right);
@@ -5524,7 +6288,7 @@ impl NotchView {
         }
     }
 
-    /// "􀧓 12%  􀫦 68%  🌡 47°" right-aligned so it ends at `right`.
+    /// "􀧓 12%  􀫦 68%  🌡 47°  ⚡ 8.4W" right-aligned so it ends at `right`.
     fn draw_sysbar(&self, x: &sysinfo::Stats, right: f64, nh: f64, a: f64) {
         let mem = if x.mem_total > 0 { x.mem_used as f64 / x.mem_total as f64 } else { 0.0 };
         let warn = |v: f64, hi: f64, crit: f64| {
@@ -5543,16 +6307,20 @@ impl NotchView {
         if let Some(t) = x.temp {
             items.push(("thermometer.medium", format!("{t:.0}°"), warn(t, 70.0, 85.0)));
         }
+        if let Some(pw) = x.power_w {
+            let txt = if pw < 10.0 { format!("{pw:.1}W") } else { format!("{pw:.0}W") };
+            items.push(("bolt.fill", txt, warn(pw, 30.0, 60.0)));
+        }
         let text_font = NSFont::monospacedDigitSystemFontOfSize_weight(11.0, unsafe { NSFontWeightSemibold });
-        let item_w = |s: &str| 15.0 + s.chars().count() as f64 * 6.8;
-        let gap = 9.0;
+        let item_w = |s: &str| 13.5 + s.chars().count() as f64 * 6.4;
+        let gap = 6.5;
         let total: f64 = items.iter().map(|(_, s, _)| item_w(s)).sum::<f64>() + gap * (items.len() as f64 - 1.0);
         let mut cx = right - total;
         for (icon, txt, col) in &items {
             if let Some(i) = self.symbol(icon, 10.0, (col.0, col.1, col.2, 0.7)) {
-                draw_centered(&i, rect(cx, 0.0, 12.0, nh), a, 1.0);
+                draw_centered(&i, rect(cx, 0.0, 11.0, nh), a, 1.0);
             }
-            draw_text(txt, rect(cx + 14.0, (nh - 14.0) / 2.0, item_w(txt), 14.0), &text_font, &rgb(*col, 0.9 * a), NSTextAlignment::Left);
+            draw_text(txt, rect(cx + 12.5, (nh - 14.0) / 2.0, item_w(txt), 14.0), &text_font, &rgb(*col, 0.9 * a), NSTextAlignment::Left);
             cx += item_w(txt) + gap;
         }
     }
@@ -5566,7 +6334,7 @@ impl NotchView {
             if bg > 0.0 {
                 fill_round(r, r.size.height / 2.0, &white(bg * a));
             }
-            let name = PAGES.iter().find(|(p, _)| *p == page).map(|(_, n)| *n).unwrap_or("circle");
+            let name = PAGES.iter().find(|(p, ..)| *p == page).map(|(_, n, ..)| *n).unwrap_or("circle");
             let col = match (selected, page) {
                 (true, Page::Claude) => (CLAUDE_ORANGE.0, CLAUDE_ORANGE.1, CLAUDE_ORANGE.2, 1.0),
                 (true, _) => (1.0, 1.0, 1.0, 1.0),
@@ -5590,6 +6358,10 @@ impl NotchView {
                         draw_centered(&i, r, a, 1.0);
                     }
                 }
+            }
+            // new notifications since the history was last opened
+            if page == Page::History && f.hist_unseen > 0 && !selected {
+                fill_circle(NSPoint::new(r.origin.x + r.size.width - 5.0, r.origin.y + 5.0), 3.5, &rgb(LOW_RED, a));
             }
         }
     }
@@ -5912,7 +6684,7 @@ impl NotchView {
             fill_round(bar, r, &white(0.18 * a));
             let mut done = bar;
             done.size.width = (done.size.width * frac).max(bar.size.height);
-            fill_round(done, r, &rgb(f.accent, a));
+            fill_round(done, r, &rgb(visible_accent(f.accent), a));
             if active {
                 let knob = NSPoint::new(bar.origin.x + bar.size.width * frac, bar.origin.y + r);
                 fill_circle(knob, 7.5, &NSColor::colorWithWhite_alpha(0.0, 0.3 * a));
@@ -5951,8 +6723,10 @@ impl NotchView {
 /// Find the built-in display with a notch (falls back to the main screen).
 fn detect_geometry(mtm: MainThreadMarker) -> Geometry {
     let screens = NSScreen::screens(mtm);
+    // the first screen is the one with the menu bar
+    let menu_bar_screen = screens.firstObject();
     let notched = screens.iter().find(|s| s.safeAreaInsets().top > 0.0);
-    let screen = notched
+    let screen = if config::get().display == "main" { menu_bar_screen } else { notched.or(menu_bar_screen) }
         .or_else(|| NSScreen::mainScreen(mtm))
         .expect("no screen");
     let frame = screen.frame();
@@ -5989,6 +6763,36 @@ fn demo_artwork() -> Retained<NSImage> {
         p.setLineWidth(6.0);
         white(alpha).setStroke();
         p.stroke();
+    }
+    #[allow(deprecated)]
+    img.unlockFocus();
+    img
+}
+
+/// A made-up "desktop with a window" for the screenshot card demo.
+fn demo_screenshot() -> Retained<NSImage> {
+    let (w, h) = (420.0, 273.0);
+    let img = NSImage::initWithSize(NSImage::alloc(), NSSize::new(w, h));
+    #[allow(deprecated)]
+    img.lockFocus();
+    let colors = NSArray::from_retained_slice(&[rgb((0.2, 0.35, 0.75), 1.0), rgb((0.55, 0.3, 0.7), 1.0), rgb((0.95, 0.55, 0.45), 1.0)]);
+    if let Some(g) = NSGradient::initWithColors(NSGradient::alloc(), &colors) {
+        g.drawInRect_angle(rect(0.0, 0.0, w, h), 30.0);
+    }
+    white(0.25).setFill();
+    NSBezierPath::fillRect(rect(0.0, h - 12.0, w, 12.0));
+    let win = rect(70.0, 40.0, 280.0, 180.0);
+    white(0.95).setFill();
+    NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(win, 10.0, 10.0).fill();
+    rgb((0.92, 0.92, 0.94), 1.0).setFill();
+    NSBezierPath::fillRect(rect(70.0, 196.0, 280.0, 14.0));
+    for (i, c) in [(1.0, 0.37, 0.34), (1.0, 0.74, 0.18), (0.16, 0.79, 0.25)].iter().enumerate() {
+        rgb(*c, 1.0).setFill();
+        NSBezierPath::bezierPathWithOvalInRect(rect(80.0 + i as f64 * 12.0, 199.0, 8.0, 8.0)).fill();
+    }
+    rgb((0.8, 0.82, 0.86), 1.0).setFill();
+    for (i, lw) in [220.0, 180.0, 240.0, 150.0, 200.0].iter().enumerate() {
+        NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(rect(90.0, 170.0 - i as f64 * 22.0, *lw, 9.0), 4.0, 4.0).fill();
     }
     #[allow(deprecated)]
     img.unlockFocus();
@@ -6047,7 +6851,12 @@ fn snapshot(mtm: MainThreadMarker, dir: &str) {
         })
         .unwrap();
     let (sys_tx, sys_rx) = mpsc::channel();
-    let _ = sys_tx.send(sysinfo::current());
+    let mut s = sysinfo::current();
+    if demo {
+        s.temp = s.temp.or(Some(47.0));
+        s.power_w = s.power_w.or(Some(8.4));
+    }
+    let _ = sys_tx.send(s);
     let (limits_tx, limits_rx) = mpsc::channel();
     let (limits_poke, _poke_rx) = mpsc::channel();
     let (ask_tx, _ask_q_rx) = mpsc::channel();
@@ -6118,7 +6927,10 @@ fn snapshot(mtm: MainThreadMarker, dir: &str) {
         ("drop", true, None, true, Page::Music),
         ("weather", true, None, true, Page::Weather),
         ("camera", true, None, true, Page::Camera),
-        ("shelf", true, None, true, Page::Shelf),
+        ("files", true, None, true, Page::Drives),
+        ("history", true, None, true, Page::History),
+        ("tab-tip", true, Some(Btn::Tab(Page::Drives)), true, Page::Music),
+        ("update", false, None, true, Page::Music),
         ("ask", true, None, true, Page::Claude),
         ("wifi", true, None, true, Page::Controls),
         ("bluetooth", true, None, true, Page::Controls),
@@ -6132,6 +6944,8 @@ fn snapshot(mtm: MainThreadMarker, dir: &str) {
         ("usb-t1", false, None, true, Page::Music),
         ("usb-t2", false, None, true, Page::Music),
         ("usb-out", false, None, true, Page::Music),
+        ("screenshot", false, None, true, Page::Music),
+        ("screenshot-copied", false, None, true, Page::Music),
         ("drives", true, None, true, Page::Drives),
         ("drives-browse", true, None, true, Page::Drives),
         ("clipboard", true, Some(Btn::Tab(Page::Music)), true, Page::Clipboard),
@@ -6150,11 +6964,35 @@ fn snapshot(mtm: MainThreadMarker, dir: &str) {
                 st.ask_answer = None;
             }
             st.expanded_at = Instant::now() - std::time::Duration::from_secs(1);
-            if name == "shelf" && st.shelf.is_empty() {
-                st.shelf = ["Documents", "Downloads", "Desktop"]
-                    .iter()
-                    .filter_map(|d| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(d)))
-                    .collect();
+            st.shelf.clear();
+            if name == "files" {
+                let home = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default());
+                for f in ["สไลด์ประชุม.key", "invoice-1123.pdf", "logo.png"] {
+                    let _ = std::fs::write(home.join(f), b"demo");
+                }
+                st.shelf = ["สไลด์ประชุม.key", "invoice-1123.pdf", "logo.png"].iter().map(|f| home.join(f)).collect();
+            }
+            if name == "history" {
+                let item = |icon, color, title: &str, detail: &str, time: &str, mins: u64, action| HistItem {
+                    icon,
+                    color,
+                    title: title.into(),
+                    detail: detail.into(),
+                    time: time.into(),
+                    at: Instant::now() - std::time::Duration::from_secs(mins * 60),
+                    action,
+                };
+                st.history = vec![
+                    item("camera.viewfinder", (0.85, 0.85, 0.9), "แคปหน้าจอ", "ภาพหน้าจอ 2569-11-30 เวลา 10.42.07.png", "10:42", 0, HistAction::Open("/tmp/x.png".into())),
+                    item("externaldrive.fill", (0.45, 0.72, 1.0), "เสียบแฟลชไดรฟ์", "Ultra Fit · SanDisk · 61.53 GB", "10:31", 11, HistAction::Files),
+                    item("timer", TIMER_ORANGE, "หมดเวลา", "ตั้งไว้ 25 นาที", "10:05", 37, HistAction::None),
+                    item("bolt.fill", CHARGE_GREEN, "เริ่มชาร์จ", "แบต 34%", "09:12", 90, HistAction::None),
+                    item("keyboard.fill", (0.7, 0.7, 0.7), "ถอดคีย์บอร์ดแล้ว", "MX Keys · Logitech", "08:55", 107, HistAction::None),
+                ];
+                st.hist_hover = Some(1);
+            }
+            if name == "update" {
+                st.update = Some(updater::Update { version: "0.2.0".into(), zip_url: String::new(), page: String::new() });
             }
             st.hovering = false;
             st.detail = match name {
@@ -6217,14 +7055,23 @@ fn snapshot(mtm: MainThreadMarker, dir: &str) {
             if let Some(info) = st.usb_info.clone() {
                 st.usb_wing = usb_wing(&info, name != "usb-out");
             }
+            if name.starts_with("screenshot") {
+                st.shot = Some(Shot { path: "ภาพหน้าจอ 2569-11-29 เวลา 21.50.12.png".into(), thumb: demo_screenshot(), dims: (3024, 1964), bytes: 2_843_000 });
+                st.shot_hover = Some(ShotBtn::Copy);
+                if name == "screenshot-copied" {
+                    st.shot_msg = Some(("คัดลอกรูปแล้ว".into(), Instant::now()));
+                    st.shot_hover = Some(ShotBtn::Trash);
+                }
+            }
             if name == "controls" {
                 let mut x = st.sys.unwrap_or_else(sysinfo::current);
+                x.power_w = x.power_w.or(Some(8.4));
                 x.net_down = 2_430_000.0;
                 x.net_up = 182_000.0;
                 st.sys = Some(x);
                 st.speed = Some(Ok(netspeed::TestResult { down: 312_400_000.0, up: 45_200_000.0, ping: Some(18.0) }));
             }
-            if name.starts_with("drives") {
+            if name.starts_with("drives") || name == "files" {
                 // demo drive: a folder of made-up files under the scratch HOME
                 let root = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("NotchDemo/USB");
                 for d in ["รูปทริปเชียงใหม่", "งานนำเสนอ", "เพลง"] {
@@ -6297,6 +7144,8 @@ fn snapshot(mtm: MainThreadMarker, dir: &str) {
                 "timerdone" => Some((Banner::TimerDone(25), ago(800), ago(800))),
                 "usb" => Some((Banner::Usb(true), ago(1500), ago(1500))),
                 "usb-t1" => Some((Banner::Usb(true), ago(550), ago(550))),
+                "screenshot" | "screenshot-copied" => Some((Banner::Shot, ago(1500), ago(1500))),
+                "update" => Some((Banner::Update(0), ago(1500), ago(1500))),
                 "usb-t2" => Some((Banner::Usb(true), ago(800), ago(800))),
                 "usb-out" => Some((Banner::Usb(false), ago(800), ago(800))),
                 _ => None,
@@ -6512,6 +7361,21 @@ fn new_state(
         usb_info: None,
         usb_wing: USB_WING,
         usb_until: None,
+        shot: None,
+        shot_rx: mpsc::channel().1,
+        shot_press: None,
+        shot_hover: None,
+        shot_msg: None,
+        display: config::get().display,
+        update: None,
+        update_msg: String::new(),
+        update_rx: mpsc::channel().1,
+        update_check_rx: None,
+        update_job: None,
+        history: Vec::new(),
+        hist_unseen: 0,
+        hist_scroll: 0.0,
+        hist_hover: None,
         clip: Vec::new(),
         clip_change: clip::change_count(),
         clip_hover: None,
@@ -6561,6 +7425,23 @@ fn main() {
     }
     if let Some(i) = args.iter().position(|a| a == "--hook") {
         status::handle_hook(args.get(i + 1).map(String::as_str).unwrap_or(""));
+        return;
+    }
+    // `notch --check-update [--download]`: what the updater sees
+    if std::env::args().any(|a| a == "--check-update") {
+        match updater::check() {
+            Ok(Some(u)) => {
+                println!("เวอร์ชันใหม่ {} (ตอนนี้ {}) → {}", u.version, updater::current(), u.zip_url);
+                if std::env::args().any(|a| a == "--download") {
+                    match updater::download(&u) {
+                        Ok(app) => println!("ดาวน์โหลดและตรวจแล้ว: {}", app.display()),
+                        Err(e) => println!("ดาวน์โหลดไม่สำเร็จ: {e}"),
+                    }
+                }
+            }
+            Ok(None) => println!("เป็นเวอร์ชันล่าสุดแล้ว ({})", updater::current()),
+            Err(e) => println!("ตรวจไม่ได้: {e}"),
+        }
         return;
     }
     if std::env::args().any(|a| a == "--usb") {
@@ -6661,6 +7542,28 @@ fn main() {
 
     power::watch();
     usb::watch();
+    {
+        // displays plugged in / out or rearranged → move the island
+        let v = view.clone();
+        let block = RcBlock::new(move |_n: NonNull<objc2_foundation::NSNotification>| v.screen_changed());
+        let token = unsafe {
+            objc2_foundation::NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
+                Some(objc2_app_kit::NSApplicationDidChangeScreenParametersNotification),
+                None,
+                None,
+                &block,
+            )
+        };
+        std::mem::forget(token); // for the life of the app
+    }
+    {
+        let (tx, rx) = mpsc::channel();
+        view.ivars().state.borrow_mut().shot_rx = rx;
+        std::thread::spawn(move || screenshot::run(tx));
+        let (tx, rx) = mpsc::channel();
+        view.ivars().state.borrow_mut().update_rx = rx;
+        std::thread::spawn(move || updater::run(tx));
+    }
 
     // Click anywhere outside the island (in another app, on the desktop, …)
     // → close it. A global monitor only sees events aimed at *other* apps, so

@@ -26,6 +26,20 @@ use crate::config::{self, Config, BOOL_KEYS};
 const IDLE_CHOICES: [(u32, &str); 6] =
     [(3, "3 วินาที"), (5, "5 วินาที"), (10, "10 วินาที"), (30, "30 วินาที"), (60, "1 นาที"), (0, "ไม่หุบ")];
 const TAG_LOGIN: isize = 100;
+/// Where the island goes (config value, menu title).
+const DISPLAYS: [(&str, &str); 2] = [("notch", "จอที่มี notch"), ("main", "จอหลัก (ที่มีแถบเมนู)")];
+/// Tabs in the settings list: key in `tab_order` → (title, on/off setting).
+const TAB_INFO: [(&str, &str, &str); 9] = [
+    ("music", "♪  เพลง", "tab_music"),
+    ("claude", "✦  Claude", "tab_claude"),
+    ("files", "ไฟล์ (ชั้นวาง + ไดรฟ์)", "tab_files"),
+    ("clipboard", "คลิปบอร์ด", "tab_clipboard"),
+    ("timer", "ตัวจับเวลา", "tab_timer"),
+    ("weather", "อากาศ", "tab_weather"),
+    ("camera", "กล้อง (กระจก)", "tab_camera"),
+    ("controls", "ควบคุม", "tab_controls"),
+    ("history", "ประวัติแจ้งเตือน", "tab_history"),
+];
 const TAG_COLOR_WELL: isize = 200;
 /// Border colour styles (config value, menu title).
 /// Where the glow goes (config value, menu title).
@@ -111,17 +125,26 @@ define_class!(
             *self.ivars().cfg.borrow_mut() = Config::default();
             save(&Config::default());
             // rebuild the window in place so every control shows the defaults
-            let mtm = self.mtm();
-            let old = WINDOW.with(|w| w.borrow_mut().take());
-            if let Some(old) = old {
-                let frame = old.frame();
-                old.setDelegate(None);
-                old.orderOut(None);
-                let new = build_window(self, mtm);
-                new.setDelegate(Some(ProtocolObject::from_ref(self)));
-                new.setFrameTopLeftPoint(NSPoint::new(frame.origin.x, frame.origin.y + frame.size.height));
-                new.makeKeyAndOrderFront(None);
-                WINDOW.with(|w| *w.borrow_mut() = Some(new));
+            self.rebuild();
+        }
+
+        /// ▲ / ▼ next to a tab: move it one place (tag = its position).
+        #[unsafe(method(tabUp:))]
+        fn tab_up(&self, sender: &NSButton) {
+            self.move_tab(sender.tag() as usize, -1);
+        }
+
+        #[unsafe(method(tabDown:))]
+        fn tab_down(&self, sender: &NSButton) {
+            self.move_tab(sender.tag() as usize, 1);
+        }
+
+        #[unsafe(method(display:))]
+        fn display(&self, sender: &NSPopUpButton) {
+            if let Some((d, _)) = DISPLAYS.get(sender.indexOfSelectedItem() as usize) {
+                let mut c = self.ivars().cfg.borrow_mut();
+                c.display = d.to_string();
+                save(&c);
             }
         }
 
@@ -169,6 +192,37 @@ define_class!(
         }
     }
 );
+
+impl Target {
+    fn move_tab(&self, i: usize, d: isize) {
+        {
+            let mut c = self.ivars().cfg.borrow_mut();
+            let j = i as isize + d;
+            if j < 0 || j as usize >= c.tab_order.len() || i >= c.tab_order.len() {
+                return;
+            }
+            c.tab_order.swap(i, j as usize);
+            save(&c);
+        }
+        self.rebuild();
+    }
+
+    /// Rebuild the window in place (same spot) so it shows the current values.
+    fn rebuild(&self) {
+        let mtm = self.mtm();
+        let old = WINDOW.with(|w| w.borrow_mut().take());
+        if let Some(old) = old {
+            let frame = old.frame();
+            old.setDelegate(None);
+            old.orderOut(None);
+            let new = build_window(self, mtm);
+            new.setDelegate(Some(ProtocolObject::from_ref(self)));
+            new.setFrameTopLeftPoint(NSPoint::new(frame.origin.x, frame.origin.y + frame.size.height));
+            new.makeKeyAndOrderFront(None);
+            WINDOW.with(|w| *w.borrow_mut() = Some(new));
+        }
+    }
+}
 
 fn save(c: &Config) {
     if let Err(e) = config::save(c) {
@@ -324,21 +378,21 @@ fn build_window(target: &Target, mtm: MainThreadMarker) -> Retained<NSWindow> {
     l.put(Retained::into_super(Retained::into_super(sub)), MARGIN, l.y, W - 2.0 * MARGIN, 18.0);
     l.y += 18.0;
 
-    l.section("แท็บที่แสดงตอนขยาย", 5.0, |l, top| {
-        let tabs = [
-            ("♪  เพลง", "tab_music"),
-            ("✦  Claude", "tab_claude"),
-            ("ชั้นวางไฟล์", "tab_shelf"),
-            ("คลิปบอร์ด", "tab_clipboard"),
-            ("ตัวจับเวลา", "tab_timer"),
-            ("อากาศ", "tab_weather"),
-            ("กล้อง (กระจก)", "tab_camera"),
-            ("ควบคุม", "tab_controls"),
-            ("ที่เก็บข้อมูล", "tab_drives"),
-        ];
-        for (i, (t, k)) in tabs.iter().enumerate() {
-            let (col, row) = (i / 5, i % 5);
-            l.checkbox(t, k, inner_x + col as f64 * half, top + row as f64 * ROW, half);
+    let order = l.cfg.tab_order.clone();
+    l.section("แท็บ (ติ๊ก = แสดง · ▲▼ = เรียงลำดับ)", order.len() as f64, |l, top| {
+        let n = order.len();
+        for (i, key) in order.iter().enumerate() {
+            let Some((_, title, setting)) = TAB_INFO.iter().find(|(k, ..)| k == key) else { continue };
+            let y = top + i as f64 * ROW;
+            l.checkbox(title, setting, inner_x, y, inner_w - 64.0);
+            for (k, (icon, action)) in [("chevron.up", sel!(tabUp:)), ("chevron.down", sel!(tabDown:))].into_iter().enumerate() {
+                let Some(img) = objc2_app_kit::NSImage::imageWithSystemSymbolName_accessibilityDescription(&ns(icon), None) else { continue };
+                let b = unsafe { NSButton::buttonWithImage_target_action(&img, Some(l.target), Some(action), mtm) };
+                b.setBordered(false);
+                b.setTag(i as isize);
+                b.setEnabled(if k == 0 { i > 0 } else { i + 1 < n });
+                l.put(Retained::into_super(Retained::into_super(b)), inner_x + inner_w - 56.0 + k as f64 * 28.0, y, 26.0, ROW);
+            }
         }
     });
 
@@ -363,15 +417,16 @@ fn build_window(target: &Target, mtm: MainThreadMarker) -> Retained<NSWindow> {
         l.put(Retained::into_super(Retained::into_super(Retained::into_super(pop))), inner_x + inner_w - 130.0, top + 4.0 * ROW, 130.0, ROW);
     });
 
-    l.section("แถบแจ้งเตือน", 4.0, |l, top| {
+    l.section("แถบแจ้งเตือน", 5.0, |l, top| {
         l.checkbox("ตอนเสียบสายชาร์จ", "banner_charging", inner_x, top, inner_w);
         l.checkbox("แบตเหลือน้อย (20% และ 10%)", "banner_low_battery", inner_x, top + ROW, inner_w);
         l.checkbox("ปรับเสียง / ความสว่าง", "banner_levels", inner_x, top + 2.0 * ROW, inner_w);
         l.checkbox("เสียบ / ถอด USB (บอกว่าเป็นแฟลชไดรฟ์, มือถือ, คีย์บอร์ด …)", "banner_usb", inner_x, top + 3.0 * ROW, inner_w);
+        l.checkbox("แคปหน้าจอ (ภาพย่อ ลากไปวาง คัดลอก ลบ)", "banner_screenshot", inner_x, top + 4.0 * ROW, inner_w);
     });
 
     l.section("มุมขวาบนตอนขยาย", 1.0, |l, top| {
-        l.checkbox("CPU · RAM · อุณหภูมิ", "sysbar", inner_x, top, half);
+        l.checkbox("CPU · RAM · อุณหภูมิ · ไฟ (W)", "sysbar", inner_x, top, half);
         l.checkbox("แบตเตอรี่", "battery", inner_x + half, top, half);
     });
 
@@ -417,12 +472,26 @@ fn build_window(target: &Target, mtm: MainThreadMarker) -> Retained<NSWindow> {
         l.put(Retained::into_super(Retained::into_super(Retained::into_super(pop))), inner_x + inner_w - 44.0 - 8.0 - 170.0, top + ROW, 170.0, ROW);
     });
 
-    l.section("ทั่วไป", 2.0, |l, top| {
+    l.section("ทั่วไป", 5.0, |l, top| {
         l.checkbox("เปิดใช้ notch (ปิดเพื่อซ่อนชั่วคราว)", "notch_enabled", inner_x, top, inner_w);
-        let top = top + ROW;
         let installed = installed_binary().is_some();
         let title = if installed { "เปิด Notch เองตอนเข้าเครื่อง" } else { "เปิด Notch เองตอนเข้าเครื่อง (ต้องติดตั้งก่อน)" };
-        l.raw_checkbox(title, TAG_LOGIN, login_plist().exists(), installed, inner_x, top, inner_w);
+        l.raw_checkbox(title, TAG_LOGIN, login_plist().exists(), installed, inner_x, top + ROW, inner_w);
+        l.checkbox("สั่นเบาๆ ที่ทัชแพดตอนลากแถบเสียง / ความสว่างถึงสุด", "haptics", inner_x, top + 2.0 * ROW, inner_w);
+        l.checkbox("ตรวจหาเวอร์ชันใหม่อัตโนมัติ (วันละครั้ง)", "auto_update", inner_x, top + 3.0 * ROW, inner_w);
+        let lab = l.label("แสดงบนจอ", 13.0, 0.0, &NSColor::labelColor());
+        l.put(Retained::into_super(Retained::into_super(lab)), inner_x + 2.0, top + 4.0 * ROW + 3.0, 160.0, 18.0);
+        let pop = NSPopUpButton::new(mtm);
+        for (_, t) in DISPLAYS {
+            pop.addItemWithTitle(&ns(t));
+        }
+        let cur = DISPLAYS.iter().position(|(d, _)| *d == l.cfg.display).unwrap_or(0);
+        pop.selectItemAtIndex(cur as isize);
+        unsafe {
+            pop.setTarget(Some(l.target));
+            pop.setAction(Some(sel!(display:)));
+        }
+        l.put(Retained::into_super(Retained::into_super(Retained::into_super(pop))), inner_x + inner_w - 190.0, top + 4.0 * ROW, 190.0, ROW);
     });
 
     // footer buttons
@@ -439,10 +508,13 @@ fn build_window(target: &Target, mtm: MainThreadMarker) -> Retained<NSWindow> {
     l.y += 32.0 + 16.0;
 
     let h = l.y;
+    // taller than the screen (small MacBooks): the window scrolls
+    let room = objc2_app_kit::NSScreen::mainScreen(mtm).map(|sc| sc.visibleFrame().size.height - 60.0).unwrap_or(h);
+    let win_h = h.min(room.max(400.0));
     let window = unsafe {
         NSWindow::initWithContentRect_styleMask_backing_defer(
             NSWindow::alloc(mtm),
-            rect(0.0, 0.0, W, h),
+            rect(0.0, 0.0, W, win_h),
             NSWindowStyleMask::Titled | NSWindowStyleMask::Closable | NSWindowStyleMask::Miniaturizable,
             NSBackingStoreType::Buffered,
             false,
@@ -450,7 +522,20 @@ fn build_window(target: &Target, mtm: MainThreadMarker) -> Retained<NSWindow> {
     };
     unsafe { window.setReleasedWhenClosed(false) };
     window.setTitle(&ns("ตั้งค่า Notch"));
-    let content = window.contentView().expect("content view");
+    let content = if win_h < h {
+        let scroll = objc2_app_kit::NSScrollView::initWithFrame(objc2_app_kit::NSScrollView::alloc(mtm), rect(0.0, 0.0, W, win_h));
+        scroll.setHasVerticalScroller(true);
+        scroll.setAutohidesScrollers(true);
+        scroll.setDrawsBackground(false);
+        let doc = NSView::initWithFrame(NSView::alloc(mtm), rect(0.0, 0.0, W, h));
+        scroll.setDocumentView(Some(&doc));
+        window.setContentView(Some(&scroll));
+        // start at the top (the document's y grows upwards)
+        doc.scrollPoint(NSPoint::new(0.0, h));
+        doc
+    } else {
+        window.contentView().expect("content view")
+    };
     // boxes first so checkboxes draw on top of them
     l.items.sort_by_key(|p| !p.view.isKindOfClass(NSBox::class()));
     for p in &l.items {
